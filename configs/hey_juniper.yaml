@@ -1,0 +1,112 @@
+# openWakeWord training config for "hey juniper".
+#
+# The top-level keys are openWakeWord's own `train.py` config (see
+# https://github.com/dscripka/openWakeWord/blob/main/examples/custom_model.yml);
+# `train.py` ignores the extra `bdh:` section, which drives this repo's pipeline
+# (data download, confusable phrases, evaluation and release). Paths are
+# relative to the work directory on the training VM.
+#
+# To train another phrase, copy this file to configs/<model_name>.yaml and
+# change model_name, target_phrase, custom_negative_phrases and bdh.release_tag.
+
+model_name: "hey_juniper"
+
+target_phrase:
+  - "hey juniper"
+
+# Phrases that sound close to the target. train.py adds these to its automatic
+# phoneme-overlap adversarial texts (where they are a tiny share), and the
+# pipeline also generates `bdh.confusable_samples` clips cycling only over
+# them, so the model sees each one hundreds of times.
+custom_negative_phrases:
+  - "hey jennifer"
+  - "hey june"
+  - "juniper"
+  - "juniper berry"
+  - "juniper tree"
+  - "hey junior"
+  - "hey jupiter"
+  - "hey jasper"
+  - "hey you"
+  - "hey jarvis"
+  - "honey pepper"
+  - "hey genie"
+  - "hey juni"
+  - "hey jenny"
+  - "hey ginger"
+  - "hey jennifer lopez"
+  - "a juniper"
+  - "say juniper"
+  - "hey diaper"
+  - "hey sniper"
+  - "hey piper"
+  - "hey june bug"
+  - "hey joe"
+  - "hey julia"
+  - "hey jupiter's moon"
+  - "the juniper bush"
+  - "hey you there"
+  - "hey there"
+  - "hey jeeves"
+  - "hey dinner's ready"
+
+n_samples: 60000
+n_samples_val: 6000
+tts_batch_size: 700
+augmentation_batch_size: 16
+augmentation_rounds: 1
+
+piper_sample_generator_path: "./piper-sample-generator"
+output_dir: "./output"
+
+rir_paths:
+  - "./mit_rirs"
+background_paths:
+  - "./audioset_16k"
+background_paths_duplication_rate:
+  - 1
+
+false_positive_validation_data_path: "./validation_set_features.npy"
+feature_data_files:
+  "ACAV100M_sample": "./openwakeword_features_ACAV100M_2000_hrs_16bit.npy"
+batch_n_per_class:
+  "ACAV100M_sample": 1024
+  "adversarial_negative": 100
+  "positive": 100
+
+model_type: "dnn"
+layer_size: 32
+steps: 50000
+max_negative_weight: 2000
+target_false_positives_per_hour: 0.2
+
+bdh:
+  release_tag: "hey_juniper-v1"
+  model_file: "hey_juniper_v1.onnx"
+  label: "Hey Juniper"
+  # Extra TTS clips cycling over custom_negative_phrases only.
+  confusable_samples: 15000
+  confusable_samples_val: 1500
+  # AudioSet (agkphysics/AudioSet parquet shards, ~490 10 s clips each):
+  # bal_train shards become background noise for augmentation; eval shards
+  # are never trained on and give a held-out false-accept rate.
+  background_shards: [0, 1, 2, 3, 4, 5, 6, 7]
+  heldout_shards: [0, 1, 2, 3, 4, 5]
+  thresholds: [0.5, 0.6, 0.7, 0.8]
+  # The app ignores repeat wakes within 2 s, so false accepts are counted as
+  # events with the same debounce rather than as raw 80 ms frames.
+  debounce_seconds: 2.0
+  # Optional real recordings (train.ps1 -RealData <zip>, see prepare_real.py).
+  real_data:
+    positive_words: ["hey_juniper"]  # dataset "word" values whose true wakes are our phrase
+    default_word: "hey_jarvis"       # word assumed for rows without one
+    eval_fraction: 0.3
+    positive_repeat: 20
+    negative_repeat: 5
+  # Stock models to compare against: recall is measured on synthetic clips of
+  # their own phrase made and augmented exactly like ours.
+  compare:
+    - name: "hey_jarvis"
+      phrase: "hey jarvis"
+      model_url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx"
+      n_samples: 3000
