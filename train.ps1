@@ -92,7 +92,7 @@ $sshOpts = @("-i", $key, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHosts
     "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR")
 
 function Log($msg) { Write-Host ("{0:HH:mm:ss} {1}" -f (Get-Date), $msg) }
-function Az {
+function AzCli {
     # az with the subscription; returns stdout, throws with the first error line on failure.
     $out = az @args --subscription $Subscription --only-show-errors 2>&1
     $rc = $LASTEXITCODE
@@ -103,7 +103,7 @@ function Az {
     if ($rc) { throw "az $($args[0..2] -join ' ') failed: $(($text -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 3) -join ' ')" }
     return ($out | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
 }
-function Ssh($ip) { ssh @sshOpts "$User@$ip" @args }
+function Ssh($ip) { ssh.exe @sshOpts "$User@$ip" @args }
 function VmState {
     $s = az vm get-instance-view -g $ResourceGroup -n wakeword-vm --subscription $Subscription `
         --query "instanceView.statuses[?starts_with(code,'PowerState')].code | [0]" -o tsv 2>$null
@@ -114,7 +114,7 @@ function Remove-Training([switch] $Storage) {
     # Delete what main.bicep created: tagged purpose=wakeword-training AND named wakeword*
     # (the OS disk is untagged but named wakeword-vm-osdisk). Never the resource group.
     Log ("teardown: deleting wakeword resources" + ($(if ($Storage) { " including storage" } else { " (keeping storage)" })))
-    $all = Az resource list -g $ResourceGroup --query "[].{id:id, name:name, type:type, purpose:tags.purpose}" -o json | ConvertFrom-Json
+    $all = AzCli resource list -g $ResourceGroup --query "[].{id:id, name:name, type:type, purpose:tags.purpose}" -o json | ConvertFrom-Json
     $mine = @($all | Where-Object {
             ($_.name -like "wakeword*" -or $_.name -like "shutdown-computevm-wakeword*") -and
             ($_.purpose -eq $Tag -or ($_.type -eq "Microsoft.Compute/disks" -and $_.name -like "wakeword-*"))
@@ -147,10 +147,14 @@ $ok = $false
 $evictionsTotal = 0
 $used = $null
 try {
-    $null = Az account show -o none
+    $null = AzCli account show -o none
     if ($Teardown) { return }
     $myIp = (Invoke-RestMethod https://api.ipify.org).Trim()
-    if (-not (Test-Path $key)) { ssh-keygen -q -t ed25519 -N "" -C "bdh-wakeword" -f $key | Out-Null }
+    if (-not (Test-Path $key)) {
+        # 'Standard' so the empty passphrase reaches ssh-keygen (Windows mode drops it and it prompts).
+        & { $PSNativeCommandArgumentPassing = "Standard"; ssh-keygen -q -t ed25519 -N "" -C "bdh-wakeword" -f $key | Out-Null }
+        if (-not (Test-Path $key)) { throw "ssh-keygen failed" }
+    }
     $pub = (Get-Content "$key.pub" -Raw).Trim()
     $bicep = Join-Path $root "infra\main.bicep"
     $bicepParams = Join-Path $root "infra\main.bicepparam"
@@ -168,7 +172,7 @@ try {
         Log "deploying spot $size in $region ($deployment)"
         $started = Get-Date
         try {
-            $outputs = Az deployment group create -g $ResourceGroup -n $deployment `
+            $outputs = AzCli deployment group create -g $ResourceGroup -n $deployment `
                 --template-file $bicep --parameters $bicepParams `
                 --parameters location=$region storageLocation=$StorageLocation vmSize=$size `
                 imagePublisher=$($img[0]) imageOffer=$($img[1]) imageSku=$($img[2]) `
@@ -189,9 +193,9 @@ try {
         $ip = $outputs.publicIpAddress.value
         $account = $outputs.storageAccountName.value
         if (-not $sasUrl) {
-            $accountKey = Az storage account keys list -g $ResourceGroup -n $account --query "[0].value" -o tsv
+            $accountKey = AzCli storage account keys list -g $ResourceGroup -n $account --query "[0].value" -o tsv
             $expiry = (Get-Date).ToUniversalTime().AddHours($MaxVmHours + 4).ToString("yyyy-MM-ddTHH:mmZ")
-            $sas = Az storage container generate-sas --account-name $account --account-key $accountKey -n runs `
+            $sas = AzCli storage container generate-sas --account-name $account --account-key $accountKey -n runs `
                 --permissions racwdl --expiry $expiry --https-only -o tsv
             $sasUrl = "https://$account.blob.core.windows.net/runs?$sas"
             Remove-Variable accountKey, sas
@@ -210,11 +214,11 @@ try {
             Push-Location $root
             try {
                 git ls-files -co --exclude-standard | Where-Object { $_ -notlike ".work/*" } | tar -cf - -T - |
-                    ssh @sshOpts "$User@$ip" "tar -xf - -C ~/bdh && find ~/bdh -type f \( -name '*.sh' -o -name '*.py' -o -name '*.yaml' \) -exec sed -i 's/\r$//' {} +"
+                    ssh.exe @sshOpts "$User@$ip" "tar -xf - -C ~/bdh && find ~/bdh -type f \( -name '*.sh' -o -name '*.py' -o -name '*.yaml' \) -exec sed -i 's/\r$//' {} +"
             }
             finally { Pop-Location }
             if ($LASTEXITCODE) { throw "copying the repo failed" }
-            $sasUrl | ssh @sshOpts "$User@$ip" "umask 077; cat > ~/.bdh_sas"
+            $sasUrl | ssh.exe @sshOpts "$User@$ip" "umask 077; tr -d '\r\n' > ~/.bdh_sas"
             $realEnv = ""
             if ($RealData) {
                 scp @sshOpts $RealData "${User}@${ip}:real.zip"
@@ -247,7 +251,8 @@ try {
                 $dest = Join-Path $work "out"
                 Remove-Item -Recurse -Force $dest -ErrorAction SilentlyContinue
                 New-Item -ItemType Directory -Force $dest | Out-Null
-                Ssh $ip "tar -cf - -C ~/runs/$runId/out ." | tar -xf - -C $dest
+                scp @sshOpts -q -r "${User}@${ip}:runs/$runId/out/*" $dest
+                if ($LASTEXITCODE) { throw "downloading outputs failed" }
                 Log "outputs in $dest"
                 $ok = $true
             }

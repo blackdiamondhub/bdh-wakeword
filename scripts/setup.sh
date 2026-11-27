@@ -41,10 +41,10 @@ if [ ! -x "$HOME/venv/bin/python" ]; then
 fi
 # shellcheck disable=SC1091
 source "$HOME/venv/bin/activate"
-pip install -q --upgrade pip wheel
+pip install -q --upgrade pip wheel 'setuptools<81'
 pip install -q torch==2.4.1 torchaudio==2.4.1 --index-url https://download.pytorch.org/whl/cu121
 # The notebook's training dependencies (minus TensorFlow: we only need ONNX).
-pip install -q numpy==1.26.4 scipy==1.11.4 onnxruntime-gpu==1.20.1 onnx \
+pip install -q numpy==1.26.4 scipy==1.11.4 onnxruntime-gpu==1.20.2 onnx \
     piper-phonemize==1.1.0 webrtcvad \
     mutagen==1.47.0 torchinfo==1.8.0 torchmetrics==1.2.0 speechbrain==0.5.14 \
     audiomentations==0.33.0 torch-audiomentations==0.11.0 acoustics==0.2.6 \

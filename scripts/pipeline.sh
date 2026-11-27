@@ -30,7 +30,8 @@ OUT=$(python -c 'import sys, yaml; c = yaml.safe_load(open(sys.argv[1])); print(
 OWW="$SHARED/openwakeword/openwakeword"
 HF=https://huggingface.co/datasets/davidscripka/openwakeword_features/resolve/main
 BIG=(openwakeword_features_ACAV100M_2000_hrs_16bit.npy validation_set_features.npy)
-SAS_URL=$(cat "$HOME/.bdh_sas")
+SAS_URL=$(tr -d '\r\n' < "$HOME/.bdh_sas")
+export HF_HUB_DISABLE_PROGRESS_BARS=1 TQDM_MININTERVAL=30
 export AZCOPY_LOG_LOCATION="$WORK/.azcopy" AZCOPY_JOB_PLAN_LOCATION="$WORK/.azcopy"
 
 ln -sfn "$SHARED/piper-sample-generator" piper-sample-generator
