@@ -229,7 +229,7 @@ try {
             Ssh $ip "bash ~/bdh/scripts/setup.sh > ~/setup.log 2>&1; rc=`$?; tail -n 4 ~/setup.log; exit `$rc"
             if ($LASTEXITCODE) { throw "setup.sh failed" }
             $smokeEnv = if ($Smoke) { "BDH_SMOKE=1" } else { "" }
-            Ssh $ip "cd ~ && $smokeEnv $realEnv BDH_RUN=$runId setsid nohup bash ~/bdh/scripts/pipeline.sh ~/bdh/$cfgRel > ~/runs/$runId/pipeline.log 2>&1 < /dev/null & echo `$! > ~/runs/$runId/pipeline.pid; echo pipeline started"
+            Ssh $ip "cd ~; $smokeEnv $realEnv BDH_RUN=$runId setsid nohup bash ~/bdh/scripts/pipeline.sh ~/bdh/$cfgRel > ~/runs/$runId/pipeline.log 2>&1 < /dev/null & echo `$! > ~/runs/$runId/pipeline.pid; echo pipeline started"
             $last = ""
             while ($true) {
                 Start-Sleep 60

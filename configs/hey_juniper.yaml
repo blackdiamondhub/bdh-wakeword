@@ -23,7 +23,6 @@ custom_negative_phrases:
   - "hey june"
   - "juniper"
   - "juniper berry"
-  - "juniper tree"
   - "hey junior"
   - "hey jupiter"
   - "hey jasper"
@@ -35,8 +34,6 @@ custom_negative_phrases:
   - "hey jenny"
   - "hey ginger"
   - "hey jennifer lopez"
-  - "a juniper"
-  - "say juniper"
   - "hey diaper"
   - "hey sniper"
   - "hey piper"
@@ -44,7 +41,6 @@ custom_negative_phrases:
   - "hey joe"
   - "hey julia"
   - "hey jupiter's moon"
-  - "the juniper bush"
   - "hey you there"
   - "hey there"
   - "hey jeeves"
@@ -75,18 +71,18 @@ batch_n_per_class:
   "positive": 100
 
 model_type: "dnn"
-layer_size: 32
-steps: 50000
-max_negative_weight: 2000
+layer_size: 64
+steps: 80000
+max_negative_weight: 500
 target_false_positives_per_hour: 0.2
 
 bdh:
-  release_tag: "hey_juniper-v1"
-  model_file: "hey_juniper_v1.onnx"
+  release_tag: "hey_juniper-v2"
+  model_file: "hey_juniper_v2.onnx"
   label: "Hey Juniper"
   # Extra TTS clips cycling over custom_negative_phrases only.
-  confusable_samples: 15000
-  confusable_samples_val: 1500
+  confusable_samples: 8000
+  confusable_samples_val: 1000
   # AudioSet (agkphysics/AudioSet parquet shards, ~490 10 s clips each):
   # bal_train shards become background noise for augmentation; eval shards
   # are never trained on and give a held-out false-accept rate.
