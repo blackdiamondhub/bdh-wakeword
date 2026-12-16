@@ -5,8 +5,18 @@ environment variable AZURE_SPEECH_KEY, region from --region). Writes 16 kHz mono
 16-bit WAVs and a zip that ``train.ps1 -ExtraClips`` takes:
 
   <out>/train/positive/*.wav, <out>/train/negative/*.wav    -> <out>/azure_tts.zip
-  <out>/test/positive/*.wav,  <out>/test/negative/*.wav     (voice-disjoint, never uploaded)
-  <out>/meta.jsonl                                          (one row per clip: voice, text, prosody)
+  <out>/test/positive/*.wav,  <out>/test/negative/*.wav     (voice-family-disjoint, never uploaded)
+  <out>/meta.jsonl            (one row per clip: voice, text, prosody, frames; one "done" row per request)
+  <out>/run.json              (fingerprint of the arguments, the script and the voice list)
+
+Test voices are whole voice families (en-US-AvaNeural, en-US-AvaMultilingualNeural
+and en-GB-AvaNeural are one speaker family), so no test speaker is in train.
+
+Resume: a re-run with the same fingerprint skips requests whose "done" row is
+present and whose clips are all on disk with the recorded length; it redoes any
+other request after deleting its files and rows. A different fingerprint, a
+directory without run.json, or a WAV that meta.jsonl does not account for stops
+the run, and the zip is built from the verified rows only.
 
 Positives say the target phrase in a few written forms; negatives are near-miss
 phrases and plain sentences, with the same voices. Each clip gets a random SSML
@@ -18,11 +28,13 @@ is projected first; the run stops if it would cost more than --max-usd at
 --usd-per-million.
 """
 import argparse
+import hashlib
 import http.client
 import io
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -167,6 +179,85 @@ def split(samples, n, min_gap_s=0.9, pad_s=0.05):
     return [samples[max(0, a * frame - pad):min(len(samples), b * frame + pad)] for a, b in segs]
 
 
+LOCALE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-")
+SUFFIX = re.compile(r"(Multilingual)?(Neural)?$")
+
+
+def family(name):
+    """Speaker family of a voice: the name without locale and Multilingual/Neural suffixes."""
+    return SUFFIX.sub("", LOCALE.sub("", name)).lower()
+
+
+def test_voice_names(voices, share, rng):
+    """Whole families, shuffled, until ``share`` of the voices are held out (at least one)."""
+    fams = {}
+    for v in voices:
+        fams.setdefault(family(v["name"]), []).append(v["name"])
+    keys = sorted(fams)
+    rng.shuffle(keys)
+    want = max(1, round(len(voices) * share))
+    test = set()
+    for k in keys:
+        if len(test) >= want:
+            break
+        test.update(fams[k])
+    return test
+
+
+def fingerprint(args, voices):
+    keep = {k: v for k, v in sorted(vars(args).items()) if k not in ("out", "max_usd", "dry_run", "min_interval")}
+    h = hashlib.sha256()
+    h.update(json.dumps({"args": keep, "voices": voices}, sort_keys=True).encode())
+    h.update(Path(__file__).read_bytes())
+    return h.hexdigest()
+
+
+def wav_frames(path):
+    try:
+        with wave.open(str(path)) as w:
+            return w.getnframes() if (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (SR, 1, 2) else -1
+    except (OSError, EOFError, wave.Error):
+        return -1
+
+
+def verified_rows(out):
+    """``(rows of complete, intact requests, set of their batch numbers)``; rewrites meta.jsonl to them
+    and deletes the files of every other request. Exits on WAVs no request accounts for."""
+    meta_path = out / "meta.jsonl"
+    rows, done = {}, set()
+    if meta_path.exists():
+        for line in meta_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # a torn last line
+            if r.get("done"):
+                done.add(r["batch"])
+            else:
+                rows.setdefault(r["batch"], []).append(r)
+    good = {b for b in done if all(wav_frames(out / r["file"]) == r.get("frames") for r in rows.get(b, []))}
+    claimed = {r["file"] for b in good for r in rows[b]} if good else set()
+    on_disk = {p.relative_to(out).as_posix() for p in out.glob("*/*/*.wav")}
+    name = re.compile(r"^azure_(?:positive|negative)_(\d{4})_\d{2}\.wav$")
+    stale = []
+    for f in sorted(on_disk - claimed):
+        m = name.match(Path(f).name)
+        if not m or int(m[1]) in good:
+            stale.append(f)
+        else:
+            (out / f).unlink()  # a request that did not finish: redone below
+    if stale:
+        sys.exit(f"{out}: {len(stale)} WAVs not in meta.jsonl (e.g. {stale[0]}); use a clean directory")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        for b in sorted(good):
+            for r in rows.get(b, []):
+                f.write(json.dumps(r) + "\n")
+            f.write(json.dumps({"batch": b, "done": True, "clips": len(rows.get(b, []))}) + "\n")
+    return [r for b in sorted(good) for r in rows.get(b, [])], good
+
+
 def write_wav(path, samples):
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as w:
@@ -176,7 +267,7 @@ def write_wav(path, samples):
         w.writeframes(samples.astype(np.int16).tobytes())
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     ap.add_argument("--region", default="westus3")
@@ -192,7 +283,7 @@ def main():
     ap.add_argument("--usd-per-million", type=float, default=15.0)
     ap.add_argument("--max-usd", type=float, default=10.0)
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     key = os.environ.get("AZURE_SPEECH_KEY", "")
     if not key:
         sys.exit("AZURE_SPEECH_KEY is not set")
@@ -200,12 +291,11 @@ def main():
     rng = random.Random(args.seed)
 
     voices = load_voices(args.region, key)
-    shuffled = voices[:]
-    rng.shuffle(shuffled)
-    n_test = max(1, round(len(voices) * args.test_voice_share))
-    test_names = {v["name"] for v in shuffled[:n_test]}
+    test_names = test_voice_names(voices, args.test_voice_share, rng)
+    n_test = len(test_names)
     print(f"{len(voices)} en-* neural voices ({len({v['locale'] for v in voices})} locales), "
-          f"{n_test} held out for test; {sum(1 for v in voices if v['styles'])} with styles")
+          f"{n_test} held out for test ({len({family(n) for n in test_names})} families); "
+          f"{sum(1 for v in voices if v['styles'])} with styles")
 
     n_sent = round(args.negatives * args.sentence_share)
     items = []
@@ -231,12 +321,20 @@ def main():
     if args.dry_run:
         return
 
+    fp = fingerprint(args, voices)
+    run_path = out / "run.json"
+    if out.exists() and any(out.iterdir()):
+        try:
+            old = json.loads(run_path.read_text(encoding="utf-8"))["fingerprint"]
+        except (OSError, ValueError, KeyError):
+            sys.exit(f"{out} is not empty and has no run.json from this script; use a clean directory")
+        if old != fp:
+            sys.exit(f"{out} was made with other arguments, voices or script; use a clean directory")
     out.mkdir(parents=True, exist_ok=True)
+    run_path.write_text(json.dumps({"fingerprint": fp, "args": {k: v for k, v in vars(args).items()},
+                                    "voices": [v["name"] for v in voices]}, indent=1, default=str))
     meta_path = out / "meta.jsonl"
-    # Resume: batches already written are skipped (same seed -> same batches).
-    done = set()
-    if meta_path.exists():
-        done = {json.loads(line)["batch"] for line in meta_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    _, done = verified_rows(out)
     meta_f = open(meta_path, "a", encoding="utf-8")
     counts = {"ok": 0, "failed_batches": 0, "split_fallback": 0}
     last = 0.0
@@ -275,18 +373,23 @@ def main():
             name = f"azure_{kind}_{bi:04d}_{j:02d}.wav"
             write_wav(out / split_name / kind / name, clip)
             meta_f.write(json.dumps({"batch": bi, "file": f"{split_name}/{kind}/{name}", "kind": kind,
-                                     "seconds": round(len(clip) / SR, 2), **u}) + "\n")
+                                     "seconds": round(len(clip) / SR, 2), "frames": len(clip), **u}) + "\n")
             counts["ok"] += 1
+        meta_f.write(json.dumps({"batch": bi, "done": True}) + "\n")
         meta_f.flush()
         if bi % 10 == 0:
             print(f"{bi + 1}/{len(batches)} requests, {counts}", flush=True)
     meta_f.close()
 
+    rows, good = verified_rows(out)
+    if len(good) != len(batches):
+        sys.exit(f"{len(batches) - len(good)} requests incomplete; re-run to finish them")
     with zipfile.ZipFile(out / "azure_tts.zip", "w", zipfile.ZIP_STORED) as zf:
-        for kind in ("positive", "negative"):
-            for p in sorted((out / "train" / kind).glob("*.wav")):
-                zf.write(p, f"{kind}/{p.name}")
-    summary = {s: {k: len(list((out / s / k).glob("*.wav"))) for k in ("positive", "negative")} for s in ("train", "test")}
+        for r in sorted(rows, key=lambda r: r["file"]):
+            if r["file"].startswith("train/"):
+                zf.write(out / r["file"], f"{r['kind']}/{Path(r['file']).name}")
+    summary = {s: {k: sum(1 for r in rows if r["file"].startswith(f"{s}/{k}/")) for k in ("positive", "negative")}
+               for s in ("train", "test")}
     (out / "summary.json").write_text(json.dumps({"counts": summary, "voices": len(voices),
                                                   "test_voices": sorted(test_names), **counts}, indent=1))
     print("done:", json.dumps(summary), counts)

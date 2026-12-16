@@ -11,17 +11,22 @@ Writes ``positive_features_{train,test}.npy`` and
 
 ``--extra NAME=DIR`` (repeatable) also augments every WAV in DIR into
 ``<output_dir>/<model_name>/NAME_features.npy`` (+ ``NAME_files.json``, the file
-name of each row). Extra sets are shuffled with a fixed seed first: torch
-augmentations such as pitch shift and background noise draw once per batch, so
-the repeated copies of one real clip (adjacent by name) would otherwise share
-those draws. Shuffled, each copy gets its own noise, reverb, gain, EQ and time
-shift. ``--only-extra`` skips the four standard sets.
+name of each row). openWakeWord's ``augment_clips`` draws pitch shift, band-stop,
+coloured noise, background noise and the room impulse response once per batch,
+so two copies of one real clip (``<id>_<k>.wav``) in the same batch would share
+those draws. Real-clip sets (``real_*``) are therefore ordered by :func:`distinct_source_order`:
+every batch-aligned block of rows holds at most one copy of each source clip
+(with a batch size of at most the number of sources), so each copy gets its own
+noise, reverb, pitch, gain, EQ and time shift. Shards are whole batches, so the
+blocks are the batches ``augment_clips`` sees. ``--only-extra`` skips the four
+standard sets. Other extra sets are shuffled with a fixed seed.
 """
 import argparse
 import json
-import random
 import multiprocessing as mp
 import os
+import random
+import re
 import zlib
 from pathlib import Path
 
@@ -29,6 +34,57 @@ import numpy as np
 import yaml
 
 SETS = ("positive_train", "negative_train", "positive_test", "negative_test")
+
+
+COPY = re.compile(r"^(?P<id>.+)_(?P<k>\d+)$")
+
+
+def source_of(path):
+    """The source clip of a copy ``<id>_<k>.wav`` (the file stem when it has no copy suffix)."""
+    stem = Path(path).stem
+    m = COPY.match(stem)
+    return m["id"] if m else stem
+
+
+def distinct_source_order(paths, batch, seed):
+    """``(ordered paths, batch size)`` with no source twice in any batch-aligned block.
+
+    The batch size is capped at the number of sources. Blocks are filled greedily
+    from the sources with the most copies left (random tie-break), which keeps
+    the copy counts balanced, so only the last block can come up short.
+    """
+    rng = random.Random(seed)
+    left = {}
+    for p in sorted(paths):
+        left.setdefault(source_of(p), []).append(p)
+    for copies in left.values():
+        rng.shuffle(copies)
+    if not left:
+        return [], batch
+    batch = max(1, min(batch, len(left)))
+    order = []
+    while left:
+        keys = list(left)
+        rng.shuffle(keys)
+        keys.sort(key=lambda k: -len(left[k]))
+        block = keys[:batch]
+        if len(block) < batch and sum(len(v) for v in left.values()) > len(block):
+            # Only a short last block keeps the blocks batch-aligned. Equal copy counts per
+            # source (prepare_real.py writes the same number for every clip of a class) stay
+            # within one of each other here, so this needs very unequal counts.
+            raise ValueError("copy counts per source too unequal for distinct-source batches")
+        for k in block:
+            order.append(left[k].pop())
+            if not left[k]:
+                del left[k]
+    return order, batch
+
+
+def shards(paths, batch, workers):
+    """Split ``paths`` into shards of whole batches (only the last may be short)."""
+    size = max(batch * 8, -(-len(paths) // (workers * 4)))
+    size -= size % batch
+    return [paths[i:i + size] for i in range(0, len(paths), size)]
 
 
 def clip_paths(directory):
@@ -103,22 +159,23 @@ def main():
     ctx = mp.get_context("spawn")
     with ctx.Pool(args.workers, maxtasksperchild=1) as pool:
         sets = [] if args.only_extra else [
-            (name, clip_paths(base / name) * rounds, "{}_features_{}.npy".format(*name.split("_"))) for name in SETS]
+            (name, clip_paths(base / name) * rounds, "{}_features_{}.npy".format(*name.split("_")), batch)
+            for name in SETS]
         for spec in args.extra:
             name, d = spec.split("=", 1)
-            paths = clip_paths(d)
-            random.Random(f"{args.seed}/{name}").shuffle(paths)
-            sets.append((name, paths, f"{name}_features.npy"))
-        for name, paths, feature_file in sets:
+            if name.startswith("real_"):  # <id>_<k>.wav copies of real clips (prepare_real.py)
+                paths, set_batch = distinct_source_order(clip_paths(d), batch, f"{args.seed}/{name}")
+            else:
+                paths, set_batch = clip_paths(d), batch
+                random.Random(f"{args.seed}/{name}").shuffle(paths)
+            sets.append((name, paths, f"{name}_features.npy", set_batch))
+        for name, paths, feature_file, set_batch in sets:
             if not paths:
                 print(f"{name}: no clips, skipped", flush=True)
                 continue
-            shard = max(batch * 8, -(-len(paths) // (args.workers * 4)))
-            shard -= shard % batch
-            jobs = []
-            for k, i in enumerate(range(0, len(paths), shard)):
-                jobs.append((paths[i:i + shard], length, str(base / f".{name}.{k:04d}.npy"),
-                             backgrounds, rirs, batch, zlib.crc32(f"{name}/{k}".encode())))
+            jobs = [(part, length, str(base / f".{name}.{k:04d}.npy"), backgrounds, rirs, set_batch,
+                     zlib.crc32(f"{name}/{k}".encode()))
+                    for k, part in enumerate(shards(paths, set_batch, args.workers))]
             parts = []
             for done, (part, rows) in enumerate(pool.imap(_worker, jobs), 1):
                 parts.append((part, rows))

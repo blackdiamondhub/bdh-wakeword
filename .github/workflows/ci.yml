@@ -23,9 +23,14 @@ jobs:
           python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]' configs/*.yaml .github/workflows/*.yml
           python3 -m py_compile scripts/*.py
           for f in configs/*.yaml; do python3 scripts/run_config.py "$f" /dev/null --smoke; done
+      - name: Unit tests
+        run: |
+          python3 -m pip install --quiet numpy pyyaml pytest
+          python3 -m pytest -q tests
       - name: PowerShell syntax
         shell: pwsh
         run: |
           $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile("$PWD/train.ps1", [ref]$null, [ref]$errors) | Out-Null
           if ($errors) { $errors; exit 1 }
+          pwsh -NoProfile -File tests/ownership.tests.ps1

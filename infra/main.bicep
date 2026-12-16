@@ -3,10 +3,13 @@
 // pipeline stage's outputs so a run survives spot evictions.
 //
 // Every resource is named "wakeword-..." (the storage account "wakeword<hash>",
-// as storage names allow no hyphens) and tagged purpose=wakeword-training, so
-// train.ps1 can find and delete exactly these resources and nothing else in a
-// shared resource group. Exception: the auto-shutdown schedule must be named
-// "shutdown-computevm-<vm name>" (it is still tagged).
+// as storage names allow no hyphens) and tagged purpose=wakeword-training and
+// wakeword-run=<runTag>, a tag unique to one train.ps1 invocation, so train.ps1
+// deletes exactly what that invocation created and nothing else in a shared
+// resource group (see infra/ownership.ps1). Exceptions: the auto-shutdown
+// schedule must be named "shutdown-computevm-<vm name>" (it is still tagged), and
+// the VM's managed OS disk takes no tags from the template, so its name
+// (osDiskName) is unique to the invocation instead.
 //
 // Deployed by train.ps1 with `az deployment group create`; see README.md.
 
@@ -55,6 +58,14 @@ param tags object = {
   purpose: 'wakeword-training'
 }
 
+@description('Tag value unique to the train.ps1 invocation that owns these resources.')
+param runTag string = ''
+
+@description('Name of the VM\'s OS disk, unique to the invocation (it cannot be tagged here).')
+param osDiskName string = 'wakeword-vm-osdisk'
+
+var allTags = union(tags, empty(runTag) ? {} : { 'wakeword-run': runTag })
+
 var prefix = 'wakeword'
 var net = '${prefix}-${location}'
 var vmName = '${prefix}-vm'
@@ -62,7 +73,7 @@ var vmName = '${prefix}-vm'
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: '${prefix}${uniqueString(resourceGroup().id)}'
   location: storageLocation
-  tags: tags
+  tags: allTags
   sku: {
     name: 'Standard_LRS'
   }
@@ -91,7 +102,7 @@ resource runs 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (deployVm) {
   name: '${net}-nsg'
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     securityRules: [
       {
@@ -114,7 +125,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (deployVm
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (deployVm) {
   name: '${net}-vnet'
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     addressSpace: {
       addressPrefixes: [
@@ -138,7 +149,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = if (deployVm) {
 resource publicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (deployVm) {
   name: '${net}-ip'
   location: location
-  tags: tags
+  tags: allTags
   sku: {
     name: 'Standard'
   }
@@ -150,7 +161,7 @@ resource publicIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (deployV
 resource nic 'Microsoft.Network/networkInterfaces@2024-05-01' = if (deployVm) {
   name: '${net}-nic'
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     enableAcceleratedNetworking: true
     networkSecurityGroup: {
@@ -176,7 +187,7 @@ resource nic 'Microsoft.Network/networkInterfaces@2024-05-01' = if (deployVm) {
 resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = if (deployVm) {
   name: vmName
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     hardwareProfile: {
       vmSize: vmSize
@@ -194,7 +205,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = if (deployVm) {
         version: imageVersion
       }
       osDisk: {
-        name: '${vmName}-osdisk'
+        name: osDiskName
         createOption: 'FromImage'
         diskSizeGB: osDiskSizeGb
         deleteOption: 'Delete'
@@ -232,7 +243,7 @@ resource gridDriver 'Microsoft.Compute/virtualMachines/extensions@2024-07-01' = 
   parent: vm
   name: 'NvidiaGpuDriverLinux'
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     publisher: 'Microsoft.HpcCompute'
     type: 'NvidiaGpuDriverLinux'
@@ -244,7 +255,7 @@ resource gridDriver 'Microsoft.Compute/virtualMachines/extensions@2024-07-01' = 
 resource autoShutdown 'Microsoft.DevTestLab/schedules@2018-09-15' = if (deployVm) {
   name: 'shutdown-computevm-${vmName}'
   location: location
-  tags: tags
+  tags: allTags
   properties: {
     status: 'Enabled'
     taskType: 'ComputeVmShutdownTask'

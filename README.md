@@ -37,13 +37,17 @@ Evaluation, at each threshold in `bdh.thresholds`:
 * False accepts are counted as wake events with the app's 2 s debounce.
 * With `-RealData` and `eval_fraction`: recall and false accepts on held-out real recordings from the
   hub, through `voice.detector`. With a `heldout_manifest` instead, the held-out clips never reach
-  the VM; compare models on them locally with `scripts/compare_real.py` (also through `voice.detector`).
+  the VM; compare models on them locally with `scripts/compare_real.py`, which replays each clip
+  through the voice app's streaming path (20 ms frames, `voice.detector`, the wake gate and the
+  2 s session debounce) at several frame alignments and reports the worst case and the mean.
 
 The recommended threshold is the lowest tested one with ≤ 0.5 false accepts/hour on both sets.
 
 ## Requirements
 
-* PowerShell 7.4+, OpenSSH client and `tar` (Windows 10+ has both), `az` signed in, `gh` signed in (for `-Publish`).
+* PowerShell 7.4+, OpenSSH client and `tar` (Windows 10+ has both), Python 3 with PyYAML
+  (`train.ps1` reads the config through `scripts/run_plan.py`), `az` signed in, `gh` signed in
+  (for `-Publish`).
 * A resource group you can deploy into. Defaults: subscription `9e09ebcd-…` (AI4Good),
   resource group `agoragw-cms-dev-rg`. Nothing outside the `wakeword*` resources is touched, and
   the resource group itself is never deleted.
@@ -56,20 +60,29 @@ The recommended threshold is the lowest tested one with ≤ 0.5 false accepts/ho
 ## Infrastructure
 
 `infra/main.bicep` (+ `infra/main.bicepparam`) deploys, every resource named `wakeword-…`
-(storage: `wakeword<hash>`) and tagged `purpose=wakeword-training`:
+(storage: `wakeword<hash>`) and tagged `purpose=wakeword-training` and `wakeword-run=<run tag>`,
+a value unique to the `train.ps1` invocation:
 
 * a Standard_LRS storage account with a private `runs` container for stage outputs;
 * an NSG allowing inbound SSH only from the caller's public IP, a VNet, a static public IP and a NIC;
 * the spot VM (`priority: Spot`, `evictionPolicy: Delete`, `maxPrice: -1`), Ubuntu 22.04
   (Azure HPC image with NVIDIA datacenter drivers for H100/A100/T4), 256 GB Premium OS disk that
-  is deleted with the VM;
+  is deleted with the VM (it cannot be tagged from the template, so it is named
+  `wakeword-vm-osdisk-<invocation id>` instead);
 * an auto-shutdown schedule (`shutdown-computevm-wakeword-vm`, the name Azure requires) set to
   the remaining VM-time budget, as a backstop if `train.ps1` dies.
 
 `train.ps1` deploys it with `az deployment group create`, once per attempt. Its `finally` block
-always deletes the resources tagged `purpose=wakeword-training` and named `wakeword*` (VM,
-schedule, disk, NIC, IP, VNet, NSG, storage), whether the run succeeded or failed, and lists what
-is still tagged. It also stops at a VM-time budget (`-MaxVmHours`, default 4).
+always deletes exactly what this invocation created (`infra/ownership.ps1`: resources carrying its
+run tag, its exact OS disk and the deployment records it made; never other runs', released models
+or the resource group), whether the run succeeded or failed, and lists what is still tagged. It
+refuses to deploy while another run's training resources exist, and stops at a VM-time budget
+(`-MaxVmHours`, default 4). `-KeepInfra` saves the run tag in `.work/.runstate.json`, which the
+next run and `-Teardown` use.
+
+The run id, which names the stage outputs in blob and on the VM, is a hash of the config, its
+held-out manifest, `scripts/` and `infra/` and the input zips (`scripts/run_plan.py`), so a run
+resumes only from stages built from the same inputs.
 
 ## Retraining / training another phrase
 
@@ -77,7 +90,8 @@ is still tagged. It also stops at a VM-time budget (`-MaxVmHours`, default 4).
    `target_phrase`, `custom_negative_phrases` (things that sound close: these get
    `bdh.confusable_samples` extra TTS clips), `bdh.release_tag`, `bdh.model_file`,
    `bdh.label` and `bdh.real_data.positive_words`. For a retrain of the same phrase, bump
-   `bdh.release_tag` and `bdh.model_file` (e.g. `hey_juniper-v2`, `hey_juniper_v2.onnx`).
+   `bdh.release_tag` and `bdh.model_file` (e.g. `hey_juniper-v2`, `hey_juniper_v2.onnx`): every
+   candidate gets a tag and file name that no release has used.
 2. Optional: download the hub's real recordings (voice app → Settings → Wake-word clips →
    *Download dataset*: `positive/`, `negative/`, `unlabelled/` + `metadata.jsonl`). Label what
    you can first. With `-RealData`, true wakes of `bdh.real_data.positive_words` become extra
@@ -86,16 +100,19 @@ is still tagged. It also stops at a VM-time budget (`-MaxVmHours`, default 4).
    `bdh.real_data.heldout_manifest`, a file of clip ids (e.g. `real_heldout/hey_juniper_v3.json`,
    a seeded 20 % per hub and class) that are dropped before anything else. Each training clip is
    written `*_repeat` times (`positive_repeat`, `negative_repeat` for fired false wakes and other
-   wakes, `near_miss_repeat`); the copies are shuffled before augmentation so each gets its own
-   noise, reverb, pitch, gain and time shift.
+   wakes, `near_miss_repeat`). The copies are ordered so no two of one clip share an augmentation
+   batch, so each gets its own noise, reverb, pitch, gain and time shift, and the final training
+   arrays are shuffled with a fixed seed so the real rows are spread through every pass.
    Optional: `-ExtraClips <zip>` adds more synthetic clips (`positive/`, `negative/` WAVs), e.g.
-   Azure neural TTS from `scripts/gen_azure_tts.py` (needs `AZURE_SPEECH_KEY`; it keeps a
-   voice-disjoint test set locally). They are augmented like the rest and used by arms with
+   Azure neural TTS from `scripts/gen_azure_tts.py` (needs `AZURE_SPEECH_KEY`; it keeps a test
+   set of whole voice families locally, and resumes only into a directory it made with the same
+   arguments, checking every clip). They are augmented like the rest and used by arms with
    `extra: true`.
    Optional: `bdh.arms` trains several variants in one VM session: every stage up to `evalset`
    is shared, and each arm only differs in which real/extra features it adds and how many copies
-   of each real clip (`real_data` overrides). Outputs go to `out/<arm>/`; `-Publish` refuses
-   multi-arm runs, so compare first and publish the chosen model by hand.
+   of each real clip (`real_data` overrides). Outputs go to `out/<arm>/`; `-Publish` refuses any
+   config with arms, an existing release tag, or outputs that are not exactly one `model_file`, so
+   compare first, then publish the chosen variant from a config without arms.
 3. Test the pipeline cheaply (tiny sample counts, ~30 min, model is useless, never published),
    keeping the VM for the real run:
 
@@ -116,6 +133,9 @@ is still tagged. It also stops at a VM-time budget (`-MaxVmHours`, default 4).
    [bdh-app-voice](https://github.com/blackdiamondhub/bdh-app-voice): add the model to
    `voice/models/` and `WAKE_WORDS` in `voice/detector.py` (the model must take `[1, 16, 96]`
    openWakeWord embeddings, as every model from this pipeline does).
+
+Tests (`pytest tests`, `pwsh tests/ownership.tests.ps1`) cover the augmentation order, the run
+id and publish guard, the TTS resume and the teardown selection; CI runs them.
 
 Check that nothing is left behind:
 

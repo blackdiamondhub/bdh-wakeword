@@ -49,14 +49,20 @@ def select(base, set_name, n):
     return (np.load(f, mmap_mode="r")[rows] if rows else None), len(rows), len(clips)
 
 
-def concat(dest, parts):
+def concat(dest, parts, seed, chunk=8192):
+    """Write the rows of ``parts`` to ``dest`` in a seeded random order.
+
+    train.py reads each feature file sequentially, a batch at a time, so the
+    real and extra rows appended after the Piper rows would otherwise arrive in
+    bursts at the end of every pass instead of mixed into each batch.
+    """
     parts = [p for p in parts if p is not None and len(p)]
     shape = (sum(len(p) for p in parts), *parts[0].shape[1:])
+    rows = np.concatenate([np.asarray(p, dtype=np.float32) for p in parts])
+    perm = np.random.default_rng(seed).permutation(shape[0])
     out = np.lib.format.open_memmap(dest, mode="w+", dtype=np.float32, shape=shape)
-    row = 0
-    for p in parts:
-        out[row:row + len(p)] = p
-        row += len(p)
+    for i in range(0, shape[0], chunk):
+        out[i:i + chunk] = rows[perm[i:i + chunk]]
     out.flush()
     return shape[0]
 
@@ -97,8 +103,10 @@ def main():
                 raise SystemExit(f"arm {arm['name']} wants the extra clips but {f.name} is missing (-ExtraClips?)")
             lst.append(np.load(f, mmap_mode="r"))
             summary[f"azure_{kind}"] = len(lst[-1])
-    summary["positive_rows"] = concat(base / "positive_features_train.npy", pos)
-    summary["negative_rows"] = concat(base / "negative_features_train.npy", neg)
+    seed = int((cfg.get("bdh") or {}).get("seed", 0))
+    summary["positive_rows"] = concat(base / "positive_features_train.npy", pos, [seed, 1])
+    summary["negative_rows"] = concat(base / "negative_features_train.npy", neg, [seed, 2])
+    summary["shuffled_seed"] = seed
 
     arm_cfg = dict(cfg)
     arm_cfg["output_dir"] = f"./output_{arm['name']}"

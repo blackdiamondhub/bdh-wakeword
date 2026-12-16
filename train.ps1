@@ -15,11 +15,19 @@
      then the next candidate); pipeline.sh resumes after the last finished stage.
   4. Downloads out/ (model, sha256, config, eval report) to .work/<run>/out
      and, with -Publish, creates the GitHub release named in bdh.release_tag.
-  5. Always (finally) deletes every resource it created - found by the
-     purpose=wakeword-training tag and the "wakeword" name prefix - and never
-     the resource group. -KeepInfra skips that, for debugging only.
+  5. Always (finally) deletes every resource this invocation created - found by
+     its own wakeword-run tag (plus its uniquely named OS disk, and only the
+     deployment records it created; see infra/ownership.ps1) - and never the
+     resource group, other runs' resources or anything released. -KeepInfra skips
+     that, for debugging only, and saves the run's tag in .work/.runstate.json
+     for the next run or -Teardown.
 
-  Requires: PowerShell 7.4+, az (logged in), gh (for -Publish), OpenSSH client, tar.
+  The run id (stage outputs in blob and on the VM) is a hash of the config, its
+  held-out manifest, scripts/ and infra/ and the input zips (scripts/run_plan.py),
+  so a changed input never resumes from stale clips, features or models.
+
+  Requires: PowerShell 7.4+, Python 3 with PyYAML, az (logged in), gh (for
+  -Publish), OpenSSH client, tar.
 
 .EXAMPLE
   ./train.ps1 -Config configs/hey_juniper.yaml -Smoke -KeepInfra   # test the pipeline (~30 min)
@@ -70,27 +78,41 @@ if (-not $Config) {
 }
 $cfgPath = (Resolve-Path $Config).Path
 $cfgRel = [IO.Path]::GetRelativePath($root, $cfgPath).Replace("\", "/")
-$model = (Select-String -Path $cfgPath -Pattern '^model_name:\s*"?([^"\s]+)"?').Matches[0].Groups[1].Value
-$releaseTag = (Select-String -Path $cfgPath -Pattern '^\s+release_tag:\s*"?([^"\s]+)"?').Matches[0].Groups[1].Value
-$runId = $model
-if ($Smoke) { $runId += "-smoke" }
-if ($RealData) {
-    $RealData = (Resolve-Path $RealData).Path
-    $runId += "-r" + (Get-FileHash $RealData -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
-}
-if ($ExtraClips) {
-    $ExtraClips = (Resolve-Path $ExtraClips).Path
-    $runId += "-x" + (Get-FileHash $ExtraClips -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
-}
+. (Join-Path $root "infra\ownership.ps1")
+$python = @("python3", "python", "py") | Where-Object { Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue } |
+    Select-Object -First 1
+if (-not $python) { throw "Python 3 (with PyYAML) is required" }
+$planArgs = @("info", $cfgPath)
+if ($Smoke) { $planArgs += "--smoke" }
+if ($RealData) { $RealData = (Resolve-Path $RealData).Path; $planArgs += "--input", $RealData }
+if ($ExtraClips) { $ExtraClips = (Resolve-Path $ExtraClips).Path; $planArgs += "--input", $ExtraClips }
+$planJson = & $python (Join-Path $root "scripts\run_plan.py") @planArgs
+if ($LASTEXITCODE) { throw "scripts/run_plan.py failed on $cfgRel" }
+$plan = $planJson | ConvertFrom-Json
+$model = $plan.model_name
+$releaseTag = $plan.release_tag
+$runId = $plan.run_id
 if ($Smoke -and $Publish) { throw "-Smoke models are useless; not publishing" }
-if ($Publish -and (Select-String -Path $cfgPath -Pattern '^\s+arms:' -Quiet)) {
-    throw "-Publish with bdh.arms: compare the arms first, then publish the chosen one by hand"
+if ($Publish) {
+    if ($plan.publishable) { throw "-Publish refused: $($plan.publishable)" }
+    gh release view $releaseTag -R $Repo --json tagName 2>$null | Out-Null
+    if (-not $LASTEXITCODE) { throw "-Publish refused: release $releaseTag already exists; give the new model a new bdh.release_tag" }
 }
 $work = Join-Path $root ".work\$runId"
 New-Item -ItemType Directory -Force $work | Out-Null
 # Temporary SSH key pair in a temp dir, deleted in finally (kept, and reused by the
 # next run, only with -KeepInfra: an existing VM keeps the key it was made with).
 $keyDirFile = Join-Path $root ".work\.keydir"
+# This invocation's ownership tag, OS disk name and deployment records. Reused only
+# from a -KeepInfra run (whose resources this run then owns, and deletes).
+$stateFile = Join-Path $root ".work\.runstate.json"
+$state = if (Test-Path $stateFile) { Get-Content $stateFile -Raw | ConvertFrom-Json } else { $null }
+if ($Teardown -and -not $state) { throw "-Teardown: no $stateFile (written by -KeepInfra); delete leftovers by hand" }
+$suffix = [guid]::NewGuid().ToString("N").Substring(0, 8)
+$runTag = if ($state) { $state.runTag } else { "$runId-$suffix" }
+$osDisk = if ($state) { $state.osDisk } else { "wakeword-vm-osdisk-$suffix" }
+$deployments = [System.Collections.Generic.List[string]]::new()
+if ($state) { foreach ($d in @($state.deployments)) { if ($d) { $deployments.Add($d) } } }
 $tmp = if (Test-Path $keyDirFile) { (Get-Content $keyDirFile -Raw).Trim() } else { "" }
 if (-not $tmp -or -not (Test-Path (Join-Path $tmp "id_ed25519"))) {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("bdh-wakeword-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -115,20 +137,18 @@ function AzCli {
 }
 function Ssh($ip) { ssh.exe @sshOpts "$User@$ip" @args }
 function VmState {
-    $s = az vm get-instance-view -g $ResourceGroup -n wakeword-vm --subscription $Subscription `
-        --query "instanceView.statuses[?starts_with(code,'PowerState')].code | [0]" -o tsv 2>$null
-    if ($LASTEXITCODE) { return "" } else { return "$s" }
+    # (JMESPath filters are mangled by az's cmd wrapper on Windows, so filter here.)
+    $v = az vm get-instance-view -g $ResourceGroup -n wakeword-vm --subscription $Subscription -o json 2>$null
+    if ($LASTEXITCODE) { return "" }
+    return "$(($v | ConvertFrom-Json).instanceView.statuses.code | Where-Object { $_ -like 'PowerState*' } | Select-Object -First 1)"
 }
 
 function Remove-Training([switch] $Storage) {
-    # Delete what main.bicep created: tagged purpose=wakeword-training AND named wakeword*
-    # (the OS disk is untagged but named wakeword-vm-osdisk). Never the resource group.
-    Log ("teardown: deleting wakeword resources" + ($(if ($Storage) { " including storage" } else { " (keeping storage)" })))
-    $all = AzCli resource list -g $ResourceGroup --query "[].{id:id, name:name, type:type, purpose:tags.purpose}" -o json | ConvertFrom-Json
-    $mine = @($all | Where-Object {
-            ($_.name -like "wakeword*" -or $_.name -like "shutdown-computevm-wakeword*") -and
-            ($_.purpose -eq $Tag -or ($_.type -eq "Microsoft.Compute/disks" -and $_.name -like "wakeword-*"))
-        })
+    # Delete what this invocation's deployments created (Select-RunResources: its run tag,
+    # or its exact OS disk name). Never the resource group or anything else.
+    Log ("teardown: deleting this run's resources ($runTag)" + ($(if ($Storage) { " including storage" } else { " (keeping storage)" })))
+    $all = AzCli resource list -g $ResourceGroup -o json | ConvertFrom-Json
+    $mine = Select-RunResources $all $runTag $osDisk
     $order = "Microsoft.Compute/virtualMachines", "Microsoft.DevTestLab/schedules", "Microsoft.Compute/disks",
     "Microsoft.Network/networkInterfaces", "Microsoft.Network/publicIPAddresses",
     "Microsoft.Network/virtualNetworks", "Microsoft.Network/networkSecurityGroups"
@@ -159,6 +179,11 @@ $used = $null
 try {
     $null = AzCli account show -o none
     if ($Teardown) { return }
+    $foreign = Select-ForeignTraining (AzCli resource list -g $ResourceGroup -o json | ConvertFrom-Json) $runTag
+    if ($foreign) {
+        $runTag = $null   # nothing to tear down in finally: none of it is ours
+        throw "another run's training resources exist ($(($foreign | ForEach-Object name) -join ', ')); not deploying over them"
+    }
     $myIp = (Invoke-RestMethod https://api.ipify.org).Trim()
     if (-not (Test-Path $key)) {
         # 'Standard' so the empty passphrase reaches ssh-keygen (Windows mode drops it and it prompts).
@@ -180,6 +205,7 @@ try {
         $img = if ($nv) { @("Canonical", "0001-com-ubuntu-server-jammy", "22_04-lts-gen2") } else { @("microsoft-dsvm", "ubuntu-hpc", "2204") }
         $deployment = "wakeword-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
         Log "deploying spot $size in $region ($deployment)"
+        $deployments.Add($deployment)
         $started = Get-Date
         try {
             $outputs = AzCli deployment group create -g $ResourceGroup -n $deployment `
@@ -187,7 +213,7 @@ try {
                 --parameters location=$region storageLocation=$StorageLocation vmSize=$size `
                 imagePublisher=$($img[0]) imageOffer=$($img[1]) imageSku=$($img[2]) `
                 installGridDriver=$($nv.ToString().ToLower()) `
-                "sshPublicKey=$pub" "allowedSshSource=$myIp/32" `
+                "sshPublicKey=$pub" "allowedSshSource=$myIp/32" "runTag=$runTag" "osDiskName=$osDisk" `
                 shutdownAfterMinutes=$([int][Math]::Ceiling(($left + 0.25) * 60)) `
                 --query properties.outputs -o json | ConvertFrom-Json
         }
@@ -290,6 +316,8 @@ try {
 
     if ($Publish) {
         $dest = Join-Path $work "out"
+        & $python (Join-Path $root "scripts\run_plan.py") check-out $cfgPath $dest
+        if ($LASTEXITCODE) { throw "-Publish refused: the downloaded outputs are not one publishable model" }
         $files = Get-ChildItem $dest -File | Where-Object { $_.Extension -in ".onnx", ".sha256", ".yaml", ".md", ".json", ".log" } | ForEach-Object FullName
         Log "publishing release $releaseTag"
         gh release create $releaseTag -R $Repo --target main --title $releaseTag --notes-file (Join-Path $dest "report.md") @files
@@ -297,17 +325,23 @@ try {
     }
 }
 finally {
-    if ($KeepInfra) {
+    if (-not $runTag) { }
+    elseif ($KeepInfra) {
         Set-Content $keyDirFile $tmp
+        [pscustomobject]@{ runTag = $runTag; osDisk = $osDisk; deployments = @($deployments) } |
+            ConvertTo-Json | Set-Content $stateFile
         Log "-KeepInfra: NOT deleting the VM/storage (auto-shutdown is the only backstop). Delete with: ./train.ps1 -Teardown"
     }
     else {
         try { Remove-Training -Storage } catch { Log "teardown error: $_" }
         try {
-            $deps = az deployment group list -g $ResourceGroup --subscription $Subscription --query "[?starts_with(name, 'wakeword-')].name" -o tsv 2>$null
-            foreach ($d in @($deps | Where-Object { $_ })) { az deployment group delete -g $ResourceGroup -n $d --subscription $Subscription --no-wait 2>$null }
+            $existing = @(az deployment group list -g $ResourceGroup --subscription $Subscription -o json 2>$null | ConvertFrom-Json | ForEach-Object name)
+            foreach ($d in (Select-RunDeployments $existing @($deployments))) {
+                az deployment group delete -g $ResourceGroup -n $d --subscription $Subscription --no-wait 2>$null
+            }
         }
         catch { }
+        Remove-Item $stateFile -ErrorAction SilentlyContinue
     }
     if (-not $KeepInfra) { Remove-Item -Recurse -Force $tmp, $keyDirFile -ErrorAction SilentlyContinue }
     Log ("VM: {0}; VM time {1:N2} h; evictions {2}" -f ($used ?? "none"), ($vmSeconds / 3600), $evictionsTotal)

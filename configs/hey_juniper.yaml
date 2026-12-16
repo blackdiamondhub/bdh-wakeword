@@ -77,8 +77,10 @@ max_negative_weight: 500
 target_false_positives_per_hour: 0.2
 
 bdh:
-  release_tag: "hey_juniper-v3"
-  model_file: "hey_juniper_v3.onnx"
+  # A new tag and file for every candidate: hey_juniper-v3 named the first-round arms
+  # (never released), so the retrained candidate is v4. v1 and v2 are never reused.
+  release_tag: "hey_juniper-v4"
+  model_file: "hey_juniper_v4.onnx"
   label: "Hey Juniper"
   # Extra TTS clips cycling over custom_negative_phrases only.
   confusable_samples: 8000
@@ -97,22 +99,16 @@ bdh:
     positive_words: ["hey_juniper"]  # dataset "word" values whose true wakes are our phrase
     default_word: "hey_jarvis"       # word assumed for rows without one
     # The one held-out mechanism: these clip ids (seeded 20 % per hub x class) are never
-    # trained on; v2 and v3 are compared on them outside the pipeline (eval_fraction stays 0).
+    # trained on; candidates are compared with v2 on them outside the pipeline
+    # (scripts/compare_real.py; eval_fraction stays 0).
     heldout_manifest: "real_heldout/hey_juniper_v3.json"
     # Copies per training clip; each copy is augmented independently.
     positive_repeat: 50
     negative_repeat: 30    # fired false wakes (and true wakes of another word)
     near_miss_repeat: 10   # scored above the collect threshold but did not fire
-  # Training arms sharing every stage up to evalset (see build_arm.py). Outputs: out/<name>/.
-  arms:
-    - name: "v3a"          # Piper + real clips
-    - name: "v3b"          # Piper + real clips + Azure neural TTS (train.ps1 -ExtraClips)
-      extra: true
-    - name: "v3c"          # v3a at the old real-clip weighting, to see what the weighting does
-      real_data:
-        positive_repeat: 20
-        negative_repeat: 5
-        near_miss_repeat: 5
+  # Optional training arms sharing every stage up to evalset (see build_arm.py), each
+  # written to out/<name>/; a config with arms cannot be published. This config is the
+  # single candidate (Piper + real clips), so it has none.
   # Stock models to compare against: recall is measured on synthetic clips of
   # their own phrase made and augmented exactly like ours.
   compare:
