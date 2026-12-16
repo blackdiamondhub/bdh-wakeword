@@ -79,8 +79,11 @@ if (-not $Config) {
 $cfgPath = (Resolve-Path $Config).Path
 $cfgRel = [IO.Path]::GetRelativePath($root, $cfgPath).Replace("\", "/")
 . (Join-Path $root "infra\ownership.ps1")
-$python = @("python3", "python", "py") | Where-Object { Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue } |
-    Select-Object -First 1
+# The first interpreter that really runs and has PyYAML (Windows' "python" may be a Store stub).
+$python = @("python3", "python", "py") | Where-Object {
+    (Get-Command $_ -CommandType Application -ErrorAction SilentlyContinue) -and
+    $(& $_ -c "import yaml" 2>$null; -not $LASTEXITCODE)
+} | Select-Object -First 1
 if (-not $python) { throw "Python 3 (with PyYAML) is required" }
 $planArgs = @("info", $cfgPath)
 if ($Smoke) { $planArgs += "--smoke" }
