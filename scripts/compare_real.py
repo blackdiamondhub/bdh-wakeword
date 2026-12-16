@@ -197,19 +197,46 @@ def summarise(clips, scored, thresholds, models):
     return out
 
 
+class _StubSDK:
+    """Import finder that serves ``bdh_sdk`` and any ``bdh_sdk.*`` as permissive stub modules."""
+
+    @staticmethod
+    def module(name):
+        mod = types.ModuleType(name)
+        mod.__path__ = []
+
+        def attr(attr_name, _name=name):
+            if attr_name.startswith("__"):
+                raise AttributeError(attr_name)
+            sub = sys.modules.get(f"{_name}.{attr_name}")
+            return sub if sub is not None else (lambda *a, **k: None)
+        mod.__getattr__ = attr
+        return mod
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "bdh_sdk" or fullname.startswith("bdh_sdk."):
+            import importlib.util
+            return importlib.util.spec_from_loader(fullname, self)
+        return None
+
+    def create_module(self, spec):
+        return self.module(spec.name)
+
+    def exec_module(self, module):
+        pass
+
+
 def stub_voice_app(tmp):
     """Make ``voice.listen`` importable outside the hub (its SDK, websockets, Django settings)."""
-    sdk = types.ModuleType("bdh_sdk")
-    sdk.__path__ = []
-    for sub in ("rpc", "tools", "secrets", "settings"):
-        mod = types.ModuleType(f"bdh_sdk.{sub}")
-        mod.__getattr__ = lambda name: (lambda *a, **k: None)
-        sys.modules[f"bdh_sdk.{sub}"] = mod
-        setattr(sdk, sub, mod)
+    sys.meta_path.insert(0, _StubSDK())
+    import importlib
+
+    for sub in ("rpc", "tools", "secrets", "settings", "events"):
+        mod = importlib.import_module(f"bdh_sdk.{sub}")
+        setattr(sys.modules["bdh_sdk"], sub, mod)
     sys.modules["bdh_sdk.settings"].as_bool = bool
     sys.modules["bdh_sdk.settings"].normalize_text = lambda s, *a, **k: s
     sys.modules["bdh_sdk.secrets"].get = lambda *a, **k: ""
-    sys.modules["bdh_sdk"] = sdk
     import django
     from django.conf import settings
 
