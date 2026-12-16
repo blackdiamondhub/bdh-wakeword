@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run the training pipeline on the VM, stage by stage:
-#   data -> generate -> augment -> evalset -> train -> eval
+#   data -> generate -> augment -> evalset -> (train -> eval) per arm
+# Arms (bdh.arms in the config, see build_arm.py) share every stage up to
+# evalset and differ only in which real/extra features they train on; without
+# bdh.arms there is one arm, "main", whose outputs go to out/ as before.
 # Each finished stage's outputs are uploaded as a tar to the blob container in
 # ~/.bdh_sas (a container URL with a SAS token, written by train.ps1) under
 # <run id>/, together with a <stage>.done marker. Re-running on a fresh VM
@@ -12,6 +15,8 @@
 #   BDH_RUN    run id: work dir ~/runs/<id> and blob prefix (default: model_name)
 #   BDH_SMOKE  1 = tiny sample counts and steps, to test the pipeline end to end
 #   BDH_REAL   path of a real-recordings dataset zip from the voice app (optional)
+#   BDH_EXTRA  path of an extra-clips zip (positive/, negative/ WAVs, e.g. Azure TTS from
+#              gen_azure_tts.py; optional): augmented like the rest, used by arms with extra: true
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -83,11 +88,14 @@ if ! done_in_blob generate; then
     say "stage generate"
     python "$OWW/train.py" --training_config "$CONFIG" --generate_clips
     python "$HERE/gen_confusables.py" "$CONFIG"
+    mkdir -p real_train real_eval azure_train
     if [ -n "${BDH_REAL:-}" ]; then
         python "$HERE/prepare_real.py" "$CONFIG" "$BDH_REAL"
     fi
-    mkdir -p real_eval
-    upload clips_train "$OUT/positive_train" "$OUT/negative_train"
+    if [ -n "${BDH_EXTRA:-}" ]; then
+        python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$BDH_EXTRA" azure_train
+    fi
+    upload clips_train "$OUT/positive_train" "$OUT/negative_train" real_train azure_train
     upload clips_test "$OUT/positive_test" "$OUT/negative_test" real_eval
     mark_done generate
     restored clips_train clips_test
@@ -98,8 +106,11 @@ if ! done_in_blob augment; then
     say "stage augment"
     restore clips_train
     restore clips_test
-    python "$HERE/augment_parallel.py" "$CONFIG"
-    upload features "$OUT"/*_features_*.npy "$OUT"/*_files.json
+    EXTRA=()
+    for k in positive other_wake false_wake near_miss; do EXTRA+=(--extra "real_$k=real_train/$k"); done
+    for k in positive negative; do EXTRA+=(--extra "azure_$k=azure_train/$k"); done
+    python "$HERE/augment_parallel.py" "$CONFIG" "${EXTRA[@]}"
+    upload features "$OUT"/*_features*.npy "$OUT"/*_files.json
     mark_done augment
     restored features
 fi
@@ -113,34 +124,39 @@ if ! done_in_blob evalset; then
     restored evalset
 fi
 
-# 5. train
-MODEL_ONNX=$(dirname "$OUT")/$NAME.onnx
-if done_in_blob train; then restore model; else
-    say "stage train"
-    restore features
-    restore clips_test
-    wait_big
-    python "$OWW/train.py" --training_config "$CONFIG" --train_model > "$WORK/train.log" 2>&1 || say "train.py exited with $?"
-    [ -s "$MODEL_ONNX" ] || { say "train produced no model"; tail -n 30 "$WORK/train.log"; exit 1; }
-    upload model "$MODEL_ONNX" train.log
-    mark_done train
-    restored model
-fi
-
-# 6. eval (cheap, always re-run)
-say "stage eval"
-restore features
-restore clips_test
-restore evalset
+# 5./6. train and eval, per arm
 wait_big
 rm -rf out && mkdir -p out
-python "$HERE/evaluate.py" "$CONFIG" --out out
-python "$HERE/sanity_check.py" "$CONFIG" --out out
 MODEL_FILE=$(python -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["bdh"]["model_file"])' "$CONFIG")
-cp "$MODEL_ONNX" "out/$MODEL_FILE"
-cp "$CONFIG_SRC" "out/$NAME.yaml"
-if [ -e train.log ]; then tr '\r' '\n' < train.log | grep -v -E "it/s\]|s/it\]" > out/train.log || true; fi
-(cd out && sha256sum "$MODEL_FILE" > "$MODEL_FILE.sha256")
+ARMS=$(python -c 'import sys, yaml; b = yaml.safe_load(open(sys.argv[1]))["bdh"]; print(" ".join(a["name"] for a in (b.get("arms") or [{"name": "main"}])))' "$CONFIG")
+for ARM in $ARMS; do
+    ARM_CONFIG="$WORK/config_$ARM.yaml"
+    ARM_ONNX="output_$ARM/$NAME.onnx"  # relative: upload tars it from $WORK
+    ARM_OUT=out/$ARM; [ "$ARM" = main ] && ARM_OUT=out
+    restore features
+    restore clips_test
+    python "$HERE/build_arm.py" "$CONFIG" "$ARM" "$ARM_CONFIG"
+    if done_in_blob "train_$ARM"; then restore "model_$ARM"; else
+        say "stage train $ARM"
+        python "$OWW/train.py" --training_config "$ARM_CONFIG" --train_model > "train_$ARM.log" 2>&1 || say "train.py ($ARM) exited with $?"
+        [ -s "$ARM_ONNX" ] || { say "train $ARM produced no model"; tail -n 30 "$WORK/train_$ARM.log"; exit 1; }
+        upload "model_$ARM" "$ARM_ONNX" "train_$ARM.log" "output_$ARM/arm.json"
+        mark_done "train_$ARM"
+        restored "model_$ARM"
+    fi
+    say "stage eval $ARM"
+    restore evalset
+    mkdir -p "$ARM_OUT"
+    python "$HERE/evaluate.py" "$ARM_CONFIG" --out "$ARM_OUT"
+    python "$HERE/sanity_check.py" "$ARM_CONFIG" --out "$ARM_OUT"
+    cp "$ARM_ONNX" "$ARM_OUT/$MODEL_FILE"
+    cp "$CONFIG_SRC" "$ARM_OUT/$NAME.yaml"
+    cp "output_$ARM/arm.json" "$ARM_OUT/arm.json"
+    if [ -e "train_$ARM.log" ]; then tr '\r' '\n' < "train_$ARM.log" | grep -v -E "it/s\]|s/it\]" > "$ARM_OUT/train.log" || true; fi
+    (cd "$ARM_OUT" && sha256sum "$MODEL_FILE" > "$MODEL_FILE.sha256")
+done
+[ -e real_eval/summary.json ] && cp real_eval/summary.json out/real_summary.json
+cp "$WORK/status.log" out/status.log
 upload out out
 mark_done eval
 say "PIPELINE DONE"

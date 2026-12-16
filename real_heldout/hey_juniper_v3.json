@@ -1,0 +1,77 @@
+{
+ "description": "Real hub clips held out from hey_juniper v3 training; v2 and v3 are compared on exactly these.",
+ "seed": 20261215,
+ "fraction": 0.2,
+ "rule": "per hub x class (true / false_fired / near_miss), labelled clips only, sorted ids, numpy default_rng(seed).choice(n=max(1, round(0.2*total))), strata in order mi,sp x true,false_fired,near_miss",
+ "exports": "voice app 0.3.0b18 dataset.zip_stream(); MI copied 2026-12-15, SP copied 2026-12-15",
+ "strata": {
+  "mi/true": {
+   "total": 11,
+   "heldout": 2,
+   "ids": [
+    "20261201T032103-7bba7d7a",
+    "20261215T044654-53bbcb0b"
+   ]
+  },
+  "mi/false_fired": {
+   "total": 36,
+   "heldout": 7,
+   "ids": [
+    "20261202T030810-0ccbc78e",
+    "20261202T033409-bf2bded2",
+    "20261206T055926-d8851175",
+    "20261209T165144-09b8945e",
+    "20261211T020330-598e29ed",
+    "20261213T023341-ae4c2593",
+    "20261213T204518-acddd3f7"
+   ]
+  },
+  "mi/near_miss": {
+   "total": 41,
+   "heldout": 8,
+   "ids": [
+    "20261207T222408-11ace518",
+    "20261208T001519-017cbaac",
+    "20261208T021521-07e875ea",
+    "20261209T040149-a83e379c",
+    "20261210T030228-e8035f16",
+    "20261210T040357-458800c8",
+    "20261212T170326-c61bfac8",
+    "20261215T145449-7887f70b"
+   ]
+  },
+  "sp/true": {
+   "total": 18,
+   "heldout": 4,
+   "ids": [
+    "20261128T003628-0ccbec66",
+    "20261128T155938-d788817e",
+    "20261128T161001-b17faa31",
+    "20261129T060133-f5e97142"
+   ]
+  },
+  "sp/false_fired": {
+   "total": 10,
+   "heldout": 2,
+   "ids": [
+    "20261128T210750-34e49acc",
+    "20261129T033547-30f7cdd8"
+   ]
+  },
+  "sp/near_miss": {
+   "total": 44,
+   "heldout": 9,
+   "ids": [
+    "20261127T191055-e80aaf19",
+    "20261127T201723-454f8080",
+    "20261127T233006-c245bbc0",
+    "20261128T051905-8ab580f4",
+    "20261128T230920-32fd7a4c",
+    "20261129T000224-d69a29e1",
+    "20261129T013528-bd04feff",
+    "20261129T031746-3a5e03b9",
+    "20261129T063804-c87a6389"
+   ]
+  }
+ }
+}

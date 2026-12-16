@@ -24,7 +24,7 @@ the `.onnx`, its `.sha256`, the config, `report.md` (evaluation) and `metrics.js
 | generate | `train.py --generate_clips`, `scripts/gen_confusables.py`, `scripts/prepare_real.py` | Piper TTS positives and adversarial negatives, extra confusable-phrase clips, real recordings |
 | augment | `scripts/augment_parallel.py` | noise/reverb augmentation + openWakeWord features (train.py's augmentation, sharded over all CPUs) |
 | evalset | `scripts/make_eval_set.py` | the same kind of test clips for the stock models we compare with (`bdh.compare`) |
-| train | `train.py --train_model` | the model, trained against the ~2000 h ACAV100M negative features and checkpoint-selected on openWakeWord's validation set |
+| train (per arm) | `scripts/build_arm.py`, `train.py --train_model` | the model, trained against the ~2000 h ACAV100M negative features and checkpoint-selected on openWakeWord's validation set |
 | eval | `scripts/evaluate.py`, `scripts/sanity_check.py` | `report.md`, `metrics.json`: false accepts/hour and recall per threshold for our model and the stock ones, plus a check through the voice app's own `voice/detector.py` |
 
 Evaluation, at each threshold in `bdh.thresholds`:
@@ -35,7 +35,9 @@ Evaluation, at each threshold in `bdh.thresholds`:
 * **Recall**: on augmented, held-out synthetic clips of each model's own phrase.
 * **Confusables accepted**: share of augmented confusable-phrase clips ("hey jennifer", "juniper", ...) that fire.
 * False accepts are counted as wake events with the app's 2 s debounce.
-* With `-RealData`: recall and false accepts on held-out real recordings from the hub, through `voice.detector`.
+* With `-RealData` and `eval_fraction`: recall and false accepts on held-out real recordings from the
+  hub, through `voice.detector`. With a `heldout_manifest` instead, the held-out clips never reach
+  the VM; compare models on them locally with `scripts/compare_real.py` (also through `voice.detector`).
 
 The recommended threshold is the lowest tested one with ≤ 0.5 false accepts/hour on both sets.
 
@@ -80,7 +82,20 @@ is still tagged. It also stops at a VM-time budget (`-MaxVmHours`, default 4).
    *Download dataset*: `positive/`, `negative/`, `unlabelled/` + `metadata.jsonl`). Label what
    you can first. With `-RealData`, true wakes of `bdh.real_data.positive_words` become extra
    positives, false wakes and true wakes of other words become extra negatives, and
-   `bdh.real_data.eval_fraction` of them is held out for a real-audio evaluation.
+   one held-out mechanism applies: either `bdh.real_data.eval_fraction` (hash of the clip id) or
+   `bdh.real_data.heldout_manifest`, a file of clip ids (e.g. `real_heldout/hey_juniper_v3.json`,
+   a seeded 20 % per hub and class) that are dropped before anything else. Each training clip is
+   written `*_repeat` times (`positive_repeat`, `negative_repeat` for fired false wakes and other
+   wakes, `near_miss_repeat`); the copies are shuffled before augmentation so each gets its own
+   noise, reverb, pitch, gain and time shift.
+   Optional: `-ExtraClips <zip>` adds more synthetic clips (`positive/`, `negative/` WAVs), e.g.
+   Azure neural TTS from `scripts/gen_azure_tts.py` (needs `AZURE_SPEECH_KEY`; it keeps a
+   voice-disjoint test set locally). They are augmented like the rest and used by arms with
+   `extra: true`.
+   Optional: `bdh.arms` trains several variants in one VM session: every stage up to `evalset`
+   is shared, and each arm only differs in which real/extra features it adds and how many copies
+   of each real clip (`real_data` overrides). Outputs go to `out/<arm>/`; `-Publish` refuses
+   multi-arm runs, so compare first and publish the chosen model by hand.
 3. Test the pipeline cheaply (tiny sample counts, ~30 min, model is useless, never published),
    keeping the VM for the real run:
 

@@ -48,6 +48,9 @@ param(
     [string] $Repo = "blackdiamondhub/bdh-wakeword",
     # A dataset zip from the voice app ("Download dataset"): positive/ negative/ unlabelled/ + metadata.jsonl.
     [string] $RealData,
+    # Extra synthetic clips (positive/ negative/ WAVs, e.g. scripts/gen_azure_tts.py's azure_tts.zip),
+    # used by the config's arms with "extra: true".
+    [string] $ExtraClips,
     [switch] $Smoke,
     [switch] $Publish,
     [switch] $KeepInfra,
@@ -75,7 +78,14 @@ if ($RealData) {
     $RealData = (Resolve-Path $RealData).Path
     $runId += "-r" + (Get-FileHash $RealData -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
 }
+if ($ExtraClips) {
+    $ExtraClips = (Resolve-Path $ExtraClips).Path
+    $runId += "-x" + (Get-FileHash $ExtraClips -Algorithm SHA256).Hash.Substring(0, 8).ToLower()
+}
 if ($Smoke -and $Publish) { throw "-Smoke models are useless; not publishing" }
+if ($Publish -and (Select-String -Path $cfgPath -Pattern '^\s+arms:' -Quiet)) {
+    throw "-Publish with bdh.arms: compare the arms first, then publish the chosen one by hand"
+}
 $work = Join-Path $root ".work\$runId"
 New-Item -ItemType Directory -Force $work | Out-Null
 # Temporary SSH key pair in a temp dir, deleted in finally (kept, and reused by the
@@ -224,6 +234,11 @@ try {
                 scp @sshOpts $RealData "${User}@${ip}:real.zip"
                 if ($LASTEXITCODE) { throw "copying the real-recordings zip failed" }
                 $realEnv = "BDH_REAL=`$HOME/real.zip"
+            }
+            if ($ExtraClips) {
+                scp @sshOpts $ExtraClips "${User}@${ip}:extra.zip"
+                if ($LASTEXITCODE) { throw "copying the extra-clips zip failed" }
+                $realEnv += " BDH_EXTRA=`$HOME/extra.zip"
             }
             Log "running setup.sh"
             Ssh $ip "bash ~/bdh/scripts/setup.sh > ~/setup.log 2>&1; rc=`$?; tail -n 4 ~/setup.log; exit `$rc"

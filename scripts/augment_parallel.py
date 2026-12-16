@@ -8,9 +8,18 @@ Python generator, which takes hours for ~130k clips.
 Writes ``positive_features_{train,test}.npy`` and
 ``negative_features_{train,test}.npy`` into ``<output_dir>/<model_name>/`` where
 ``train.py --train_model`` expects them.
+
+``--extra NAME=DIR`` (repeatable) also augments every WAV in DIR into
+``<output_dir>/<model_name>/NAME_features.npy`` (+ ``NAME_files.json``, the file
+name of each row). Extra sets are shuffled with a fixed seed first: torch
+augmentations such as pitch shift and background noise draw once per batch, so
+the repeated copies of one real clip (adjacent by name) would otherwise share
+those draws. Shuffled, each copy gets its own noise, reverb, gain, EQ and time
+shift. ``--only-extra`` skips the four standard sets.
 """
 import argparse
 import json
+import random
 import multiprocessing as mp
 import os
 import zlib
@@ -71,6 +80,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("config")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    ap.add_argument("--extra", action="append", default=[], metavar="NAME=DIR")
+    ap.add_argument("--only-extra", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     cfg = yaml.safe_load(open(args.config))
 
@@ -90,8 +102,17 @@ def main():
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(args.workers, maxtasksperchild=1) as pool:
-        for name in SETS:
-            paths = clip_paths(base / name) * rounds
+        sets = [] if args.only_extra else [
+            (name, clip_paths(base / name) * rounds, "{}_features_{}.npy".format(*name.split("_"))) for name in SETS]
+        for spec in args.extra:
+            name, d = spec.split("=", 1)
+            paths = clip_paths(d)
+            random.Random(f"{args.seed}/{name}").shuffle(paths)
+            sets.append((name, paths, f"{name}_features.npy"))
+        for name, paths, feature_file in sets:
+            if not paths:
+                print(f"{name}: no clips, skipped", flush=True)
+                continue
             shard = max(batch * 8, -(-len(paths) // (args.workers * 4)))
             shard -= shard % batch
             jobs = []
@@ -102,9 +123,10 @@ def main():
             for done, (part, rows) in enumerate(pool.imap(_worker, jobs), 1):
                 parts.append((part, rows))
                 print(f"{name}: {done}/{len(jobs)} shards", flush=True)
-            kind, split = name.split("_")
-            out_file = base / f"{kind}_features_{split}.npy"
+            out_file = base / feature_file
             total = sum(rows for _, rows in parts)
+            if total != len(paths):  # *_files.json maps rows to clips; a drop would misalign it
+                raise SystemExit(f"{name}: {total} feature rows for {len(paths)} clips")
             first = np.load(parts[0][0], mmap_mode="r")
             out = np.lib.format.open_memmap(out_file, mode="w+", dtype=np.float32,
                                             shape=(total, *first.shape[1:]))
