@@ -106,3 +106,130 @@ def test_stale_wav_refused(tmp_path):
     (tmp_path / "train" / "positive" / "stray.wav").write_bytes(b"x")
     with pytest.raises(SystemExit, match="not in meta.jsonl"):
         g.main([str(tmp_path)] + ARGS)
+
+
+def zip_bytes(out):
+    with zipfile.ZipFile(out / "azure_tts.zip") as z:
+        return {n: z.read(n) for n in sorted(z.namelist())}
+
+
+def meta(out):
+    return [json.loads(line) for line in (out / "meta.jsonl").read_text().splitlines() if line.strip()]
+
+
+@pytest.fixture
+def clean(tmp_path):
+    out = tmp_path / "clean"
+    g.main([str(out)] + ARGS)
+    return out
+
+
+def test_service_failure_is_not_marked_done(tmp_path, monkeypatch, clean):
+    out = tmp_path / "out"
+    calls = {"n": 0}
+
+    def flaky(region, key, body):
+        calls["n"] += 1
+        if 3 <= calls["n"] <= 3 + 8:  # request 2 and all its one-by-one fallbacks
+            raise RuntimeError("HTTP 429: too many requests")
+        return fake_synth(region, key, body)
+
+    monkeypatch.setattr(g, "synth", flaky)
+    with pytest.raises(SystemExit, match="incomplete"):
+        g.main([str(out)] + ARGS)
+    assert 2 not in {r["batch"] for r in meta(out) if r.get("done")}
+    assert not list(out.glob("*/*/azure_*_0002_*.wav"))
+    assert not (out / "azure_tts.zip").exists()
+
+    monkeypatch.setattr(g, "synth", fake_synth)
+    g.main([str(out)] + ARGS)
+    assert zip_bytes(out) == zip_bytes(clean)
+
+
+def test_partial_fallback_is_not_marked_done(tmp_path, monkeypatch, clean):
+    out = tmp_path / "out"
+    calls = {"n": 0}
+
+    def unsplittable_then_one_fails(region, key, body):
+        calls["n"] += 1
+        if calls["n"] in (1, 2):  # request 0 twice: one segment too few -> one-by-one fallback
+            return fake_synth(region, key, body)[: -int(2.3 * g.SR)]
+        if calls["n"] == 5:  # third utterance of the fallback
+            raise RuntimeError("HTTP 500")
+        return fake_synth(region, key, body)
+
+    monkeypatch.setattr(g, "synth", unsplittable_then_one_fails)
+    with pytest.raises(SystemExit, match="incomplete"):
+        g.main([str(out)] + ARGS)
+    assert 0 not in {r["batch"] for r in meta(out) if r.get("done")}
+    assert not list(out.glob("*/*/azure_*_0000_*.wav"))
+    monkeypatch.setattr(g, "synth", fake_synth)
+    g.main([str(out)] + ARGS)
+    assert zip_bytes(out) == zip_bytes(clean)
+
+
+def test_short_clip_fails_the_request(tmp_path, monkeypatch):
+    def one_short(region, key, body):
+        a = fake_synth(region, key, body)
+        if body.count("<voice ") == 8:
+            a[int(0.7 * g.SR) + 1000:int(0.7 * g.SR) + 8000] = 0  # first utterance ~60 ms
+        return a
+
+    monkeypatch.setattr(g, "synth", one_short)
+    with pytest.raises(SystemExit, match="incomplete"):
+        g.main([str(tmp_path)] + ARGS)
+
+
+@pytest.mark.parametrize("damage", ["header_intact_truncation", "same_length_corruption", "row_missing"])
+def test_damaged_finished_request_is_redone(tmp_path, clean, damage):
+    out = tmp_path / "out"
+    g.main([str(out)] + ARGS)
+    rows = [r for r in meta(out) if not r.get("done")]
+    victim = rows[3]
+    path = out / victim["file"]
+    data = path.read_bytes()
+    if damage == "header_intact_truncation":
+        path.write_bytes(data[: 44 + (len(data) - 44) // 2])  # header still claims every frame
+        with __import__("wave").open(str(path)) as w:
+            assert w.getnframes() == victim["frames"]
+    elif damage == "same_length_corruption":
+        b = bytearray(data)
+        b[-100] ^= 0xFF
+        path.write_bytes(bytes(b))
+    else:
+        lines = [line for line in (out / "meta.jsonl").read_text().splitlines()
+                 if json.loads(line).get("file") != victim["file"]]
+        (out / "meta.jsonl").write_text("\n".join(lines) + "\n")
+    assert g.clip_check(path) != (victim["frames"], victim["sha256"]) or damage == "row_missing"
+    g.main([str(out)] + ARGS)
+    assert zip_bytes(out) == zip_bytes(clean)
+    assert path.read_bytes() == (clean / victim["file"]).read_bytes()
+
+
+def test_done_record_without_rows_is_redone(tmp_path, clean):
+    out = tmp_path / "out"
+    g.main([str(out)] + ARGS)
+    kept = [line for line in (out / "meta.jsonl").read_text().splitlines()
+            if json.loads(line).get("done") or json.loads(line)["batch"] != 1]
+    (out / "meta.jsonl").write_text("\n".join(kept) + "\n")
+    for f in out.glob("*/*/azure_*_0001_*.wav"):
+        f.unlink()
+    g.main([str(out)] + ARGS)  # was a KeyError
+    assert zip_bytes(out) == zip_bytes(clean)
+
+
+def test_old_done_record_without_file_list_is_redone(tmp_path, clean):
+    out = tmp_path / "out"
+    g.main([str(out)] + ARGS)
+    lines = []
+    for line in (out / "meta.jsonl").read_text().splitlines():
+        r = json.loads(line)
+        if r.get("done") and r["batch"] == 0:
+            r = {"batch": 0, "done": True}
+        lines.append(json.dumps(r))
+    (out / "meta.jsonl").write_text("\n".join(lines) + "\n")
+    batches_done = {r["batch"] for r in meta(out) if r.get("done") and "files" in r}
+    assert 0 not in batches_done
+    g.main([str(out)] + ARGS)
+    assert zip_bytes(out) == zip_bytes(clean)
+    assert any(r.get("done") and r["batch"] == 0 and r.get("files") for r in meta(out))

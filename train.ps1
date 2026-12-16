@@ -87,8 +87,8 @@ $python = @("python3", "python", "py") | Where-Object {
 if (-not $python) { throw "Python 3 (with PyYAML) is required" }
 $planArgs = @("info", $cfgPath)
 if ($Smoke) { $planArgs += "--smoke" }
-if ($RealData) { $RealData = (Resolve-Path $RealData).Path; $planArgs += "--input", $RealData }
-if ($ExtraClips) { $ExtraClips = (Resolve-Path $ExtraClips).Path; $planArgs += "--input", $ExtraClips }
+if ($RealData) { $RealData = (Resolve-Path $RealData).Path; $planArgs += "--real", $RealData }
+if ($ExtraClips) { $ExtraClips = (Resolve-Path $ExtraClips).Path; $planArgs += "--extra", $ExtraClips }
 $planJson = & $python (Join-Path $root "scripts\run_plan.py") @planArgs
 if ($LASTEXITCODE) { throw "scripts/run_plan.py failed on $cfgRel" }
 $plan = $planJson | ConvertFrom-Json
@@ -106,11 +106,24 @@ New-Item -ItemType Directory -Force $work | Out-Null
 # Temporary SSH key pair in a temp dir, deleted in finally (kept, and reused by the
 # next run, only with -KeepInfra: an existing VM keeps the key it was made with).
 $keyDirFile = Join-Path $root ".work\.keydir"
-# This invocation's ownership tag, OS disk name and deployment records. Reused only
-# from a -KeepInfra run (whose resources this run then owns, and deletes).
+# This invocation's ownership record: run tag, OS disk name, deployment records,
+# subscription and resource group (infra/ownership.ps1). Saved before the first deploy
+# and kept until a cleanup confirms nothing of the run is left. A record from a
+# -KeepInfra run is reused (this run then owns, and deletes, those resources); any other
+# record means an earlier cleanup did not finish, and only -Teardown may proceed.
 $stateFile = Join-Path $root ".work\.runstate.json"
-$state = if (Test-Path $stateFile) { Get-Content $stateFile -Raw | ConvertFrom-Json } else { $null }
-if ($Teardown -and -not $state) { throw "-Teardown: no $stateFile (written by -KeepInfra); delete leftovers by hand" }
+$state = Read-RunState $stateFile
+if ($Teardown -and -not $state) { throw "-Teardown: no $stateFile; nothing recorded to tear down (check the subscription by hand)" }
+if ($state -and -not $Teardown -and -not $state.keptInfra) {
+    throw "an earlier run's cleanup was not confirmed ($stateFile, run tag $($state.runTag)); run ./train.ps1 -Teardown first"
+}
+if ($state) {
+    if ($state.subscription -ne $Subscription -or $state.resourceGroup -ne $ResourceGroup) {
+        Write-Host "using the recorded subscription/resource group: $($state.subscription) / $($state.resourceGroup)"
+    }
+    $Subscription = $state.subscription
+    $ResourceGroup = $state.resourceGroup
+}
 $suffix = [guid]::NewGuid().ToString("N").Substring(0, 8)
 $runTag = if ($state) { $state.runTag } else { "$runId-$suffix" }
 $osDisk = if ($state) { $state.osDisk } else { "wakeword-vm-osdisk-$suffix" }
@@ -146,33 +159,25 @@ function VmState {
     return "$(($v | ConvertFrom-Json).instanceView.statuses.code | Where-Object { $_ -like 'PowerState*' } | Select-Object -First 1)"
 }
 
+function Save-State {
+    Save-RunState $stateFile @{ runTag = $runTag; osDisk = $osDisk; runId = $runId; subscription = $Subscription
+        resourceGroup = $ResourceGroup; deployments = @($deployments); keptInfra = [bool]($KeepInfra -and -not $Teardown) }
+}
 function Remove-Training([switch] $Storage) {
     # Delete what this invocation's deployments created (Select-RunResources: its run tag,
-    # or its exact OS disk name). Never the resource group or anything else.
+    # or its exact OS disk name), and with -Storage also its storage account (the real hub
+    # audio and features) and deployment records. Never the resource group or anything
+    # else. Returns Invoke-RunCleanup's result: Clean only if a fresh listing finds nothing.
     Log ("teardown: deleting this run's resources ($runTag)" + ($(if ($Storage) { " including storage" } else { " (keeping storage)" })))
-    $all = AzCli resource list -g $ResourceGroup -o json | ConvertFrom-Json
-    $mine = Select-RunResources $all $runTag $osDisk
-    $order = "Microsoft.Compute/virtualMachines", "Microsoft.DevTestLab/schedules", "Microsoft.Compute/disks",
-    "Microsoft.Network/networkInterfaces", "Microsoft.Network/publicIPAddresses",
-    "Microsoft.Network/virtualNetworks", "Microsoft.Network/networkSecurityGroups"
-    if ($Storage) { $order += "Microsoft.Storage/storageAccounts" }
-    foreach ($type in $order) {
-        $ids = @($mine | Where-Object type -eq $type | ForEach-Object id)
-        if ($ids) {
-            Log "  deleting $($ids.Count) x $type"
-            for ($try = 1; $try -le 3; $try++) {
-                az resource delete --ids @ids --subscription $Subscription --only-show-errors -o none 2>&1 | Out-Null
-                if (-not $LASTEXITCODE) { break }
-                Start-Sleep 20
-            }
-        }
-    }
-    $left = @($mine | Where-Object type -notin "Microsoft.Compute/virtualMachines/extensions")
-    foreach ($r in $left) {
-        if ($r.type -eq "Microsoft.Storage/storageAccounts" -and -not $Storage) { continue }
-        az resource show --ids $r.id --subscription $Subscription -o none 2>$null
-        if (-not $LASTEXITCODE) { Log "  WARNING: still present: $($r.name)" }
-    }
+    $r = Invoke-RunCleanup -State @{ runTag = $runTag; osDisk = $osDisk; deployments = @($deployments) } `
+        -KeepStorage:(-not $Storage) -Log { param($m) Log $m } `
+        -ListResources { AzCli resource list -g $ResourceGroup -o json | ConvertFrom-Json } `
+        -DeleteIds { param($ids) $null = AzCli resource delete --ids @ids -o none } `
+        -ListDeployments { AzCli deployment group list -g $ResourceGroup -o json | ConvertFrom-Json | ForEach-Object name } `
+        -DeleteDeployment { param($d) $null = AzCli deployment group delete -g $ResourceGroup -n $d }
+    foreach ($e in $r.Errors) { Log "  error: $e" }
+    foreach ($n in $r.Remaining) { Log "  WARNING: still present: $n" }
+    return $r
 }
 
 $vmSeconds = 0.0
@@ -187,6 +192,7 @@ try {
         $runTag = $null   # nothing to tear down in finally: none of it is ours
         throw "another run's training resources exist ($(($foreign | ForEach-Object name) -join ', ')); not deploying over them"
     }
+    Save-State   # before anything exists, so even a crash mid-deploy leaves a record for -Teardown
     $myIp = (Invoke-RestMethod https://api.ipify.org).Trim()
     if (-not (Test-Path $key)) {
         # 'Standard' so the empty passphrase reaches ssh-keygen (Windows mode drops it and it prompts).
@@ -209,6 +215,7 @@ try {
         $deployment = "wakeword-" + (Get-Date).ToUniversalTime().ToString("yyyyMMddHHmmss")
         Log "deploying spot $size in $region ($deployment)"
         $deployments.Add($deployment)
+        Save-State
         $started = Get-Date
         try {
             $outputs = AzCli deployment group create -g $ResourceGroup -n $deployment `
@@ -224,7 +231,7 @@ try {
             if ("$_" -like "STOP:*") { throw }
             Log "  deploy failed: $("$_".Substring(0, [Math]::Min(400, "$_".Length)))"
             $vmSeconds += ((Get-Date) - $started).TotalSeconds
-            Remove-Training
+            $null = Remove-Training
             $ci++; $evictions = 0
             continue
         }
@@ -311,7 +318,7 @@ try {
         if ($evicted) {
             $evictions++; $evictionsTotal++
             Log "VM evicted ($evictions on $size@$region)"
-            Remove-Training
+            $null = Remove-Training
             if ($evictions -ge $MaxEvictions) { $ci++; $evictions = 0 }
         }
     }
@@ -328,26 +335,28 @@ try {
     }
 }
 finally {
-    if (-not $runTag) { }
-    elseif ($KeepInfra) {
+    $cleanupFailed = $false
+    # No record saved means nothing was deployed (Save-State runs before the first deploy).
+    if (-not $runTag -or -not (Test-Path $stateFile)) { }
+    elseif ($KeepInfra -and -not $Teardown) {
         Set-Content $keyDirFile $tmp
-        [pscustomobject]@{ runTag = $runTag; osDisk = $osDisk; deployments = @($deployments) } |
-            ConvertTo-Json | Set-Content $stateFile
+        Save-State
         Log "-KeepInfra: NOT deleting the VM/storage (auto-shutdown is the only backstop). Delete with: ./train.ps1 -Teardown"
     }
     else {
-        try { Remove-Training -Storage } catch { Log "teardown error: $_" }
-        try {
-            $existing = @(az deployment group list -g $ResourceGroup --subscription $Subscription -o json 2>$null | ConvertFrom-Json | ForEach-Object name)
-            foreach ($d in (Select-RunDeployments $existing @($deployments))) {
-                az deployment group delete -g $ResourceGroup -n $d --subscription $Subscription --no-wait 2>$null
-            }
+        $r = $null
+        try { $r = Remove-Training -Storage } catch { Log "teardown error: $_" }
+        if (Complete-RunState $stateFile $r) {
+            Log "teardown confirmed: nothing of run $runTag is left"
         }
-        catch { }
-        Remove-Item $stateFile -ErrorAction SilentlyContinue
+        else {
+            $cleanupFailed = $true
+            Log "TEARDOWN NOT CONFIRMED: kept $stateFile; retry with ./train.ps1 -Teardown"
+        }
     }
     if (-not $KeepInfra) { Remove-Item -Recurse -Force $tmp, $keyDirFile -ErrorAction SilentlyContinue }
     Log ("VM: {0}; VM time {1:N2} h; evictions {2}" -f ($used ?? "none"), ($vmSeconds / 3600), $evictionsTotal)
     Log "resources still tagged purpose=$Tag in the subscription:"
     az resource list --subscription $Subscription --tag purpose=$Tag --query "[].{name:name, type:type}" -o table
+    if ($cleanupFailed) { throw "teardown not confirmed; run ./train.ps1 -Teardown" }
 }

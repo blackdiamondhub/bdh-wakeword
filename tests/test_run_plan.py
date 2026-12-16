@@ -33,7 +33,7 @@ def repo(tmp_path):
 
 
 def rid(repo, **kw):
-    return run_plan.run_id(repo / "c.yaml", kw.get("inputs", [repo / "real.zip"]), kw.get("smoke", False), repo)
+    return run_plan.run_id(repo / "c.yaml", kw.get("inputs", {"real": repo / "real.zip"}), kw.get("smoke", False), repo)
 
 
 def test_run_id_changes_with_every_input(repo):
@@ -61,7 +61,17 @@ def test_run_id_changes_with_every_input(repo):
     after_zip = rid(repo)
     assert after_zip != after_infra
     assert rid(repo, smoke=True).startswith("hey_juniper-smoke-")
-    assert rid(repo, inputs=[]) != after_zip
+    assert rid(repo, inputs={}) != after_zip
+
+
+def test_input_roles_are_part_of_the_id(repo):
+    z = repo / "real.zip"
+    as_real = rid(repo, inputs={"real": z})
+    as_extra = rid(repo, inputs={"extra": z})
+    both = rid(repo, inputs={"real": z, "extra": z})
+    assert len({as_real, as_extra, both, rid(repo, inputs={})}) == 4
+    with pytest.raises(ValueError):
+        rid(repo, inputs={"other": z})
 
 
 def test_pycache_does_not_change_run_id(repo):
@@ -100,27 +110,92 @@ def test_publishable_single_model(tmp_path):
     assert "release_tag" in run_plan.publishable(run_plan.load(tmp_path / "c.yaml"))
 
 
+def pb_varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def fake_onnx(graph=b"\x0a\x04node"):
+    """A minimal ModelProto: ir_version=8 (field 1), producer_name (2), graph (7)."""
+    return (b"\x08" + pb_varint(8) + b"\x12\x04test" + b"\x3a" + pb_varint(len(graph)) + graph)
+
+
 def test_check_out_needs_exactly_the_model_file(tmp_path):
+    import hashlib
     (tmp_path / "c.yaml").write_text(BASE)
     cfg = run_plan.load(tmp_path / "c.yaml")
     out = tmp_path / "out"
     out.mkdir()
+    model = out / "hey_juniper_v9.onnx"
     assert run_plan.check_out(cfg, out)  # none
-    (out / "hey_juniper_v9.onnx").write_bytes(b"m")
+    model.write_bytes(fake_onnx())
     assert run_plan.check_out(cfg, out) is None
-    (out / "other.onnx").write_bytes(b"m")
+    (out / "other.onnx").write_bytes(fake_onnx())
     assert run_plan.check_out(cfg, out)  # two
     (out / "other.onnx").unlink()
     (out / "v3a").mkdir()
     (out / "v3a" / "hey_juniper_v9.onnx").write_bytes(b"m")
     assert run_plan.check_out(cfg, out) is None  # top level only
 
+    (out / "hey_juniper_v9.onnx.sha256").write_text(hashlib.sha256(fake_onnx()).hexdigest() + "  hey_juniper_v9.onnx\n")
+    assert run_plan.check_out(cfg, out) is None
+    (out / "hey_juniper_v9.onnx.sha256").write_text("0" * 64 + "  hey_juniper_v9.onnx\n")
+    assert "does not match" in run_plan.check_out(cfg, out)
+
+
+@pytest.mark.parametrize("data,why", [
+    (b"", "empty"),
+    (b"garbage that is not protobuf \xff\xff\xff", None),
+    (fake_onnx()[:-3], "truncated"),
+    (b"\x08\x08\x12\x04test", "no graph"),
+    (b"\x3a\x02\x0a\x00", "no ir_version"),
+])
+def test_check_out_rejects_invalid_model_files(tmp_path, data, why):
+    (tmp_path / "c.yaml").write_text(BASE)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "hey_juniper_v9.onnx").write_bytes(data)
+    problem = run_plan.check_out(run_plan.load(tmp_path / "c.yaml"), out)
+    assert problem and "not a valid ONNX model" in problem
+    if why:
+        assert why in problem
+
+
+def test_check_out_rejects_a_directory_or_symlink(tmp_path):
+    (tmp_path / "c.yaml").write_text(BASE)
+    cfg = run_plan.load(tmp_path / "c.yaml")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "hey_juniper_v9.onnx").mkdir()
+    assert "not a regular file" in run_plan.check_out(cfg, out)
+    (out / "hey_juniper_v9.onnx").rmdir()
+    real = tmp_path / "elsewhere.onnx"
+    real.write_bytes(fake_onnx())
+    try:
+        (out / "hey_juniper_v9.onnx").symlink_to(real)
+    except OSError:
+        pytest.skip("no symlinks here")
+    assert "not a regular file" in run_plan.check_out(cfg, out)
+
+
+def test_check_out_accepts_the_v4_model_if_present():
+    out = REPO / ".work" / "hey_juniper-23bcae881034" / "out"
+    if not (out / "hey_juniper_v4.onnx").exists():
+        pytest.skip("local v4 outputs not present")
+    cfg = run_plan.load(REPO / "configs" / "hey_juniper.yaml")
+    assert run_plan.check_out(cfg, out) is None
+
 
 def test_real_configs_load():
     for cfg in sorted((REPO / "configs").glob("*.yaml")):
         info = run_plan.load(cfg)
         assert info["model_name"]
-        run_plan.run_id(cfg, [], False, REPO)
+        run_plan.run_id(cfg, {}, False, REPO)
 
 
 def test_cli_info(repo, capsys, monkeypatch):

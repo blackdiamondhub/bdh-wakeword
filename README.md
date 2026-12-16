@@ -72,17 +72,24 @@ a value unique to the `train.ps1` invocation:
 * an auto-shutdown schedule (`shutdown-computevm-wakeword-vm`, the name Azure requires) set to
   the remaining VM-time budget, as a backstop if `train.ps1` dies.
 
-`train.ps1` deploys it with `az deployment group create`, once per attempt. Its `finally` block
+`train.ps1` deploys it with `az deployment group create`, once per attempt. Before the first
+deploy it saves the run's ownership record (run tag, OS disk name, deployment records,
+subscription and resource group) to `.work/.runstate.json`. Its `finally` block
 always deletes exactly what this invocation created (`infra/ownership.ps1`: resources carrying its
 run tag, its exact OS disk and the deployment records it made; never other runs', released models
 or the resource group), whether the run succeeded or failed, and lists what is still tagged. It
 refuses to deploy while another run's training resources exist, and stops at a VM-time budget
-(`-MaxVmHours`, default 4). `-KeepInfra` saves the run tag in `.work/.runstate.json`, which the
-next run and `-Teardown` use.
+(`-MaxVmHours`, default 4). The record is deleted only once a fresh listing confirms nothing of
+the run is left, including its storage account (which holds the real hub audio and features)
+and its deployment records. If any delete or listing fails (sign-in expired, Azure conflict), the
+record is kept, the run exits with an error, and `./train.ps1 -Teardown` retries the cleanup with
+the recorded subscription and resource group; no new run starts until it has succeeded.
+`-KeepInfra` keeps the resources and the record, which the next run and `-Teardown` use.
 
 The run id, which names the stage outputs in blob and on the VM, is a hash of the config, its
-held-out manifest, `scripts/` and `infra/` and the input zips (`scripts/run_plan.py`), so a run
-resumes only from stages built from the same inputs.
+held-out manifest, `scripts/` and `infra/` and the input zips by role (`-RealData` and
+`-ExtraClips` hash separately, so the same zip passed as the other role is a different run;
+`scripts/run_plan.py`), so a run resumes only from stages built from the same inputs.
 
 ## Retraining / training another phrase
 
@@ -106,12 +113,16 @@ resumes only from stages built from the same inputs.
    Optional: `-ExtraClips <zip>` adds more synthetic clips (`positive/`, `negative/` WAVs), e.g.
    Azure neural TTS from `scripts/gen_azure_tts.py` (needs `AZURE_SPEECH_KEY`; it keeps a test
    set of whole voice families locally, and resumes only into a directory it made with the same
-   arguments, checking every clip). They are augmented like the rest and used by arms with
+   arguments. A request is marked done only when every one of its utterances came back; on
+   resume each done request must list exactly its expected clips, and each clip's PCM must
+   match the recorded frame count and sha256, or the whole request is redone. It exits non-zero
+   while any request is incomplete: re-run it). They are augmented like the rest and used by arms with
    `extra: true`.
    Optional: `bdh.arms` trains several variants in one VM session: every stage up to `evalset`
    is shared, and each arm only differs in which real/extra features it adds and how many copies
    of each real clip (`real_data` overrides). Outputs go to `out/<arm>/`; `-Publish` refuses any
-   config with arms, an existing release tag, or outputs that are not exactly one `model_file`, so
+   config with arms, an existing release tag, or outputs that are not exactly one `model_file` (a
+   regular file holding a valid ONNX model, matching its `.sha256` if present), so
    compare first, then publish the chosen variant from a config without arms.
 3. Test the pipeline cheaply (tiny sample counts, ~30 min, model is useless, never published),
    keeping the VM for the real run:
@@ -135,7 +146,9 @@ resumes only from stages built from the same inputs.
    openWakeWord embeddings, as every model from this pipeline does).
 
 Tests (`pytest tests`, `pwsh tests/ownership.tests.ps1`) cover the augmentation order, the run
-id and publish guard, the TTS resume and the teardown selection; CI runs them.
+id (input roles) and publish guard (model file checks), the TTS resume (service failures,
+truncated and corrupted clips) and the teardown (selection, a failed cleanup kept for retry, a
+retry that removes the storage account); CI runs them.
 
 Check that nothing is left behind:
 

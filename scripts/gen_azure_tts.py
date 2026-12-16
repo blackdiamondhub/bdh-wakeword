@@ -212,19 +212,38 @@ def fingerprint(args, voices):
     return h.hexdigest()
 
 
-def wav_frames(path):
+def clip_check(path):
+    """``(frames, sha256 of the PCM)`` read from the data itself, or ``None`` if the file is not
+    16 kHz mono 16-bit or holds fewer samples than its header says (a cut-off write)."""
     try:
         with wave.open(str(path)) as w:
-            return w.getnframes() if (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (SR, 1, 2) else -1
+            if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (SR, 1, 2):
+                return None
+            n = w.getnframes()
+            pcm = w.readframes(n)
     except (OSError, EOFError, wave.Error):
-        return -1
+        return None
+    if len(pcm) != n * 2:
+        return None
+    return n, hashlib.sha256(pcm).hexdigest()
 
 
-def verified_rows(out):
+def expected_files(batches, test_names):
+    """Batch number -> the exact clip files that batch must produce, in order."""
+    exp = {}
+    for bi, batch in enumerate(batches):
+        exp[bi] = [f"{'test' if u['voice'] in test_names else 'train'}/{kind}/azure_{kind}_{bi:04d}_{j:02d}.wav"
+                   for j, (kind, u) in enumerate(batch)]
+    return exp
+
+
+def verified_rows(out, expected):
     """``(rows of complete, intact requests, set of their batch numbers)``; rewrites meta.jsonl to them
-    and deletes the files of every other request. Exits on WAVs no request accounts for."""
+    and deletes the files of every other request. A request counts only if it has a done record
+    naming exactly its ``expected`` files, a row for each, and every file's PCM matches the row's
+    frame count and sha256. Exits on WAVs no request accounts for."""
     meta_path = out / "meta.jsonl"
-    rows, done = {}, set()
+    rows, done = {}, {}
     if meta_path.exists():
         for line in meta_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -234,11 +253,19 @@ def verified_rows(out):
             except json.JSONDecodeError:
                 continue  # a torn last line
             if r.get("done"):
-                done.add(r["batch"])
+                done[r["batch"]] = r.get("files")
             else:
                 rows.setdefault(r["batch"], []).append(r)
-    good = {b for b in done if all(wav_frames(out / r["file"]) == r.get("frames") for r in rows.get(b, []))}
-    claimed = {r["file"] for b in good for r in rows[b]} if good else set()
+
+    def intact(b):
+        want = expected.get(b)
+        got = rows.get(b, [])
+        if not want or done.get(b) != want or [r["file"] for r in got] != want:
+            return False
+        return all(clip_check(out / r["file"]) == (r.get("frames"), r.get("sha256")) for r in got)
+
+    good = {b for b in done if intact(b)}
+    claimed = {r["file"] for b in good for r in rows.get(b, [])}
     on_disk = {p.relative_to(out).as_posix() for p in out.glob("*/*/*.wav")}
     name = re.compile(r"^azure_(?:positive|negative)_(\d{4})_\d{2}\.wav$")
     stale = []
@@ -254,7 +281,7 @@ def verified_rows(out):
         for b in sorted(good):
             for r in rows.get(b, []):
                 f.write(json.dumps(r) + "\n")
-            f.write(json.dumps({"batch": b, "done": True, "clips": len(rows.get(b, []))}) + "\n")
+            f.write(json.dumps({"batch": b, "done": True, "files": expected[b]}) + "\n")
     return [r for b in sorted(good) for r in rows.get(b, [])], good
 
 
@@ -334,7 +361,8 @@ def main(argv=None):
     run_path.write_text(json.dumps({"fingerprint": fp, "args": {k: v for k, v in vars(args).items()},
                                     "voices": [v["name"] for v in voices]}, indent=1, default=str))
     meta_path = out / "meta.jsonl"
-    _, done = verified_rows(out)
+    expected = expected_files(batches, test_names)
+    _, done = verified_rows(out, expected)
     meta_f = open(meta_path, "a", encoding="utf-8")
     counts = {"ok": 0, "failed_batches": 0, "split_fallback": 0}
     last = 0.0
@@ -366,22 +394,27 @@ def main(argv=None):
                     print(f"batch {bi} single: {e}", flush=True)
                     one = None
                 pieces.append(one[0] if one else None)
-        for j, ((kind, u), clip) in enumerate(zip(batch, pieces)):
-            if clip is None or len(clip) < SR * 0.25:
-                continue
-            split_name = "test" if u["voice"] in test_names else "train"
-            name = f"azure_{kind}_{bi:04d}_{j:02d}.wav"
-            write_wav(out / split_name / kind / name, clip)
-            meta_f.write(json.dumps({"batch": bi, "file": f"{split_name}/{kind}/{name}", "kind": kind,
-                                     "seconds": round(len(clip) / SR, 2), "frames": len(clip), **u}) + "\n")
+        # A request is done only when every utterance came back usable; otherwise none of it is
+        # kept and a re-run redoes the whole request.
+        bad = sum(c is None or len(c) < SR * 0.25 for c in pieces) + max(0, len(batch) - len(pieces))
+        if bad:
+            counts["failed_batches"] += 1
+            print(f"batch {bi}: {bad} of {len(batch)} utterances failed; not kept", flush=True)
+            continue
+        for (kind, u), clip, rel in zip(batch, pieces, expected[bi]):
+            pcm = clip.astype(np.int16)
+            write_wav(out / rel, pcm)
+            meta_f.write(json.dumps({"batch": bi, "file": rel, "kind": kind, "seconds": round(len(pcm) / SR, 2),
+                                     "frames": len(pcm), "sha256": hashlib.sha256(pcm.tobytes()).hexdigest(),
+                                     **u}) + "\n")
             counts["ok"] += 1
-        meta_f.write(json.dumps({"batch": bi, "done": True}) + "\n")
+        meta_f.write(json.dumps({"batch": bi, "done": True, "files": expected[bi]}) + "\n")
         meta_f.flush()
         if bi % 10 == 0:
             print(f"{bi + 1}/{len(batches)} requests, {counts}", flush=True)
     meta_f.close()
 
-    rows, good = verified_rows(out)
+    rows, good = verified_rows(out, expected)
     if len(good) != len(batches):
         sys.exit(f"{len(batches) - len(good)} requests incomplete; re-run to finish them")
     with zipfile.ZipFile(out / "azure_tts.zip", "w", zipfile.ZIP_STORED) as zf:
